@@ -20,10 +20,14 @@ limitations under the License.
 namespace xllm::kernel::musa {
 
 __device__ __forceinline__ void musa_report_device_error() {
-#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310
-  // On MP31 (mcc 5.1.0), both __trap() and __musa_trap() inflate
-  // localSizeBytes to 16 KiB/thread (~1 MiB * blockDim per graph executable in
-  // musaGraphInstantiate), and __brkpt() fails to compile. Trigger
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 310 &&             \
+    defined(__MUSACC_VER_MAJOR__) && __MUSACC_VER_MAJOR__ == 5 && \
+    defined(__MUSACC_VER_MINOR__) && __MUSACC_VER_MINOR__ == 1 && \
+    defined(__MUSACC_VER_PATCHLEVEL__) && __MUSACC_VER_PATCHLEVEL__ == 0
+  // Verified workaround scoped strictly to MP31 + mcc 5.1.0: __trap() lowers
+  // to __musa_trap() with 16 KiB/thread localSizeBytes (~1 MiB * blockDim per
+  // graph executable in musaGraphInstantiate), __brkpt() fails in the backend,
+  // and __assertfail() is commented out in clang's MUSA wrapper. Trigger
   // musaErrorIllegalAddress (700) with 0B stack; callers must also skip invalid
   // address calculations and memory ops via continue/return while keeping
   // collective barriers convergent.

@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #if defined(USE_MUSA)
@@ -34,18 +35,29 @@ limitations under the License.
 // Generic MUSA hardware optimization for small H2D transfers (applies to all
 // MUSA models, including Qwen and DeepSeek-V4.1).
 //
-// Each helper uses a thread-local 8-slot pinned host ring guarded by per-slot
-// completion events. A slot is reused only after its recorded DMA completion
-// event reports complete (safe across streams on the same thread). If all 8
-// slots are still in flight, staging falls back to a standalone pinned buffer
-// so active H2D transfers are never overwritten.
+// Each helper uses per-device, thread-local 8-slot pinned host rings guarded
+// by per-slot completion events. A slot is reused only after its recorded DMA
+// completion event reports complete (safe across streams on the same thread).
+// Any event whose device differs from the target device is reset before new H2D
+// submission. If all 8 slots are still in flight, staging falls back to a
+// standalone pinned buffer so active H2D transfers are never overwritten.
 namespace xllm::musa_pinned_staging {
 
 #if defined(USE_MUSA)
+inline c10::DeviceIndex resolve_musa_device_index(const c10::Device& device) {
+  if (device.has_index()) {
+    return device.index();
+  }
+  const auto* impl =
+      c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1);
+  return impl->getDevice().index();
+}
+
 template <size_t kSlots>
 struct PinSlot final {
   torch::Tensor buf;
   std::optional<c10::Event> dma_done;
+  c10::DeviceIndex device_index = -1;
   bool in_flight = false;
 };
 
@@ -56,17 +68,32 @@ struct PinRing final {
 };
 
 template <size_t kSlots>
+struct DevicePinRings final {
+  std::unordered_map<c10::DeviceIndex, PinRing<kSlots>> by_device;
+
+  PinRing<kSlots>& for_device(const c10::Device& device) {
+    return by_device[resolve_musa_device_index(device)];
+  }
+};
+
+template <size_t kSlots>
 inline void acquire_pin_slot(PinRing<kSlots>& ring,
+                             const c10::Device& target_device,
                              int64_t slot_capacity_bytes,
                              int64_t needed_bytes,
                              torch::Tensor& pin_out,
                              int& slot_idx_out) {
+  const c10::DeviceIndex target_idx = resolve_musa_device_index(target_device);
   for (size_t attempt = 0; attempt < kSlots; ++attempt) {
     const size_t idx = (ring.next + attempt) % kSlots;
     auto& slot = ring.slots[idx];
     if (!slot.in_flight || !slot.dma_done.has_value() ||
         slot.dma_done->query()) {
       slot.in_flight = false;
+      if (slot.dma_done.has_value() && slot.device_index != target_idx) {
+        slot.dma_done.reset();
+        slot.device_index = -1;
+      }
       ring.next = (idx + 1) % kSlots;
       if (!slot.buf.defined() || slot.buf.numel() < slot_capacity_bytes) {
         slot.buf = torch::empty({slot_capacity_bytes},
@@ -97,9 +124,11 @@ inline void mark_pin_slot_in_flight(PinRing<kSlots>& ring,
   if (slot_idx < 0) {
     return;
   }
+  const c10::DeviceIndex target_idx = resolve_musa_device_index(device);
   auto& slot = ring.slots[static_cast<size_t>(slot_idx)];
-  if (!slot.dma_done.has_value()) {
+  if (!slot.dma_done.has_value() || slot.device_index != target_idx) {
     slot.dma_done.emplace(c10::DeviceType::PrivateUse1);
+    slot.device_index = target_idx;
   }
   const auto* impl =
       c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1);
@@ -116,7 +145,8 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
                                         torch::Tensor& second_device_inout) {
 #if defined(USE_MUSA)
   constexpr size_t kMaxPackedBytes = 16384;
-  if (first.empty() || second.empty() || first_device_inout.device().is_cpu() ||
+  if (first.empty() || second.empty() ||
+      first_device_inout.device().type() != c10::DeviceType::PrivateUse1 ||
       first_device_inout.device() != second_device_inout.device() ||
       first_device_inout.scalar_type() != torch::kInt) {
     return false;
@@ -134,10 +164,13 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
   if (total_bytes > kMaxPackedBytes) {
     return false;
   }
-  static thread_local PinRing<8> ring;
+  const torch::Device target_device = first_device_inout.device();
+  static thread_local DevicePinRings<8> rings;
+  auto& ring = rings.for_device(target_device);
   torch::Tensor pin;
   int slot_idx = -1;
   acquire_pin_slot(ring,
+                   target_device,
                    static_cast<int64_t>(kMaxPackedBytes),
                    static_cast<int64_t>(total_bytes),
                    pin,
@@ -157,7 +190,6 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
   }
   first_host_out = make_cpu_tensor(first);
   second_host_out = make_cpu_tensor(second);
-  const torch::Device target_device = first_device_inout.device();
   const torch::TensorOptions byte_opts =
       first_device_inout.options().dtype(torch::kUInt8);
   torch::Tensor packed =
@@ -192,7 +224,7 @@ inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
 #if defined(USE_MUSA)
   constexpr size_t kMaxElements = 1024;
   if (values.empty() || values.size() > kMaxElements ||
-      options.device().is_cpu()) {
+      options.device().type() != c10::DeviceType::PrivateUse1) {
     return false;
   }
   const torch::ScalarType dtype = c10::typeMetaToScalarType(options.dtype());
@@ -203,10 +235,11 @@ inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
       static_cast<int64_t>(kMaxElements * sizeof(int64_t));
   const int64_t count = static_cast<int64_t>(values.size());
   const int64_t bytes = count * static_cast<int64_t>(sizeof(int64_t));
-  static thread_local PinRing<8> ring;
+  static thread_local DevicePinRings<8> rings;
+  auto& ring = rings.for_device(options.device());
   torch::Tensor pin;
   int slot_idx = -1;
-  acquire_pin_slot(ring, max_bytes, bytes, pin, slot_idx);
+  acquire_pin_slot(ring, options.device(), max_bytes, bytes, pin, slot_idx);
   std::memcpy(
       pin.data_ptr<uint8_t>(), values.data(), static_cast<size_t>(bytes));
   torch::Tensor dev_bytes =
@@ -230,7 +263,7 @@ inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
 #if defined(USE_MUSA)
   constexpr size_t kMaxElements = 1024;
   if (values.empty() || values.size() > kMaxElements ||
-      options.device().is_cpu()) {
+      options.device().type() != c10::DeviceType::PrivateUse1) {
     return false;
   }
   const torch::ScalarType dtype = c10::typeMetaToScalarType(options.dtype());
@@ -243,10 +276,11 @@ inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
   const int64_t count = static_cast<int64_t>(values.size());
   const int64_t bytes =
       count * static_cast<int64_t>(is_i64 ? sizeof(int64_t) : sizeof(int32_t));
-  static thread_local PinRing<8> ring;
+  static thread_local DevicePinRings<8> rings;
+  auto& ring = rings.for_device(options.device());
   torch::Tensor pin;
   int slot_idx = -1;
-  acquire_pin_slot(ring, max_bytes, bytes, pin, slot_idx);
+  acquire_pin_slot(ring, options.device(), max_bytes, bytes, pin, slot_idx);
   uint8_t* host_base = pin.data_ptr<uint8_t>();
   if (is_i64) {
     int64_t* dst = reinterpret_cast<int64_t*>(host_base);
@@ -288,7 +322,8 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
                                         uint64_t& attention_buffer_bytes,
                                         DetachFn&& detach_if_shared) {
 #if defined(USE_MUSA)
-  if (fixed_capacity || target_device.is_cpu() || total_bytes > 65536) {
+  if (fixed_capacity || target_device.type() != c10::DeviceType::PrivateUse1 ||
+      total_bytes > 65536) {
     return false;
   }
   for (const auto& entry : entries) {
@@ -297,11 +332,16 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
     }
   }
   detach_if_shared();
-  static thread_local PinRing<8> pin_ring;
+  static thread_local DevicePinRings<8> pin_rings;
+  auto& pin_ring = pin_rings.for_device(target_device);
   torch::Tensor pin;
   int slot_idx = -1;
-  acquire_pin_slot(
-      pin_ring, 65536, static_cast<int64_t>(total_bytes), pin, slot_idx);
+  acquire_pin_slot(pin_ring,
+                   target_device,
+                   65536,
+                   static_cast<int64_t>(total_bytes),
+                   pin,
+                   slot_idx);
   if (!attention_device_buffer.defined() ||
       attention_device_buffer.device() != target_device ||
       attention_buffer_capacity < total_bytes) {

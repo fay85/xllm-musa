@@ -1376,16 +1376,37 @@ class Qwen3_5ForCausalLM(PyModelBase):
                 )
         return result
 
-    def _should_precompute_verify_greedy(self, inputs: ModelInput) -> bool:
-        metadata = inputs.metadata
+    def _verify_bucket_rows(self, inputs: ModelInput) -> int:
         rows = inputs.input_batch.num_tokens_after_padding
+        warmup_cfg = getattr(self, "_warmup_config", None)
+        buckets = warmup_cfg.get("graph_capture_sizes") if isinstance(warmup_cfg, Mapping) else None
+        if buckets:
+            width = inputs.input_batch.num_scheduled_tokens[0] if inputs.input_batch.num_scheduled_tokens else 1
+            for size in buckets:
+                bucket = int(size)
+                if rows <= bucket and bucket % width == 0:
+                    return bucket
+        return rows
+
+    def _supports_precompute_verify_greedy(self, inputs: ModelInput) -> bool:
+        metadata = inputs.metadata
+        rows = self._verify_bucket_rows(inputs)
         return (
             self.lm_head is not None
             and (self.cfg.tp_size == 1 or 0 < rows <= 256)
             and isinstance(metadata, AttentionMetadataView)
             and metadata.is_spec_verify
-            and bool(metadata.precompute_verify_greedy)
         )
+
+    def _should_precompute_verify_greedy(self, inputs: ModelInput) -> bool:
+        return self._supports_precompute_verify_greedy(inputs) and bool(
+            cast(AttentionMetadataView, inputs.metadata).precompute_verify_greedy
+        )
+
+    def graph_warmup_variants(self, inputs: ModelInput) -> tuple[int, ...]:
+        if self._supports_precompute_verify_greedy(inputs):
+            return (0, 1)
+        return (0,)
 
     def graph_variant(self, inputs: ModelInput) -> int:
         return int(self._should_precompute_verify_greedy(inputs))

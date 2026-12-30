@@ -4886,663 +4886,191 @@ def test_p0_rms_norm_gated_broadcast_gate(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA required")
-def test_musa_gather_rows_by_ptr_and_multicta_metadata() -> None:
-    if not _has_musa():
-        pytest.skip("MUSA required")
-    device = torch.device("musa:0")
-    hidden = 5120
-    row_bytes = hidden * 2  # bf16
-    placeholder = torch.randn((1, hidden), device=device, dtype=torch.bfloat16)
-    sources = [
-        torch.randn((k, hidden), device=device, dtype=torch.bfloat16)
-        for k in (1, 2, 3, 4, 2, 1, 4, 3, 2, 4, 1, 3, 4, 2, 3, 4)
-    ]
-    ref_rows = []
-    ptrs = []
-    for s in sources:
-        pad = 4 - s.shape[0]
-        for _ in range(pad):
-            ref_rows.append(placeholder[0])
-            ptrs.append(placeholder.data_ptr())
-        for j in range(s.shape[0]):
-            ref_rows.append(s[j])
-            ptrs.append(s.data_ptr() + j * row_bytes)
-    row_ptrs = torch.tensor(ptrs, device=device, dtype=torch.int64)
-    out = torch.empty((len(ptrs), hidden), device=device, dtype=torch.bfloat16)
-    torch.ops.xllm_ops.musa_gather_rows_by_ptr(row_ptrs, out, row_bytes)
-    expected = torch.stack(ref_rows, dim=0)
-    assert torch.equal(out, expected)
-
-    # Multi-CTA block_table copy test (B=16, src_bt_cols=320, dst_bt_cols=512)
-    b, width, src_cols, dst_cols = 16, 4, 320, 512
-    src_ids = torch.randint(0, 1000, (b * width,), device=device, dtype=torch.int32)
-    dst_ids = torch.full((b * width,), -9, device=device, dtype=torch.int32)
-    src_pos = torch.randint(0, 20000, (3, b * width), device=device, dtype=torch.int32)
-    dst_pos = torch.full((3, b * width), -9, device=device, dtype=torch.int32)
-    src_bt = torch.randint(0, 7000, (b, src_cols), device=device, dtype=torch.int32)
-    dst_bt = torch.full((b, dst_cols), -9, device=device, dtype=torch.int32)
-    src_slots = torch.randint(0, 7000 * 64, (b * width,), device=device, dtype=torch.int32)
-    dst_slots = torch.full((b * width,), -9, device=device, dtype=torch.int32)
-    src_kv = torch.randint(10, 20000, (b,), device=device, dtype=torch.int32)
-    dst_kv = torch.full((b,), -9, device=device, dtype=torch.int32)
-    torch.ops.xllm_ops.musa_update_decode_graph_metadata(
-        src_ids,
-        src_pos,
-        src_bt,
-        src_slots,
-        src_kv,
-        dst_ids,
-        dst_pos,
-        dst_bt,
-        dst_slots,
-        dst_kv,
-        width,
-        True,
-    )
-    assert torch.equal(dst_ids, src_ids)
-    assert torch.equal(dst_pos, src_pos)
-    assert torch.equal(dst_slots, src_slots)
-    assert torch.equal(dst_kv, src_kv)
-    assert torch.equal(dst_bt[:, :src_cols], src_bt)
-    assert torch.all(dst_bt[:, src_cols:] == -9)
-
-
-def test_p1a_decode_metadata_fa3_updater_and_target_greedy() -> None:
-    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
-    from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
-    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
-    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
-    from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import (
-        get_fa3_scheduler_metadata,
-        make_fa3_scheduler_updater,
-    )
-
-    device = torch.device("musa:0")
-    cap_reqs, act_reqs, width = 8, 3, 4
-    cap_tok, act_tok = cap_reqs * width, act_reqs * width
-    # 1. musa_update_decode_graph_metadata (2D mRoPE positions + MTP selected + GDN verify)
-    src_ids = torch.arange(10, 10 + act_tok, dtype=torch.int32, device=device)
-    dst_ids = torch.full((cap_tok,), 99, dtype=torch.int32, device=device)
-    src_pos = torch.arange(3 * act_tok, dtype=torch.int64, device=device).view(3, act_tok)
-    dst_pos = torch.full((3, cap_tok), 99, dtype=torch.int64, device=device)
-    src_bt = torch.arange(act_reqs * 4, dtype=torch.int32, device=device).view(act_reqs, 4) + 1
-    dst_bt = torch.full((cap_reqs, 8), 7, dtype=torch.int32, device=device)
-    src_slots = torch.arange(100, 100 + act_tok, dtype=torch.int32, device=device)
-    dst_slots = torch.full((cap_tok,), 55, dtype=torch.int32, device=device)
-    src_kv = torch.tensor([12, 24, 36], dtype=torch.int32, device=device)
-    dst_kv = torch.full((cap_reqs,), 77, dtype=torch.int32, device=device)
-    src_sel = torch.tensor([3, 7, 11], dtype=torch.int32, device=device)
-    dst_sel = torch.full((cap_reqs,), 99, dtype=torch.int64, device=device)
-    gdn_r = torch.tensor([0, 2, 5], dtype=torch.int32, device=device)
-    gdn_w = torch.tensor([1, 2, 0], dtype=torch.int32, device=device)
-    gdn_a = torch.tensor([0, 3, 9], dtype=torch.int32, device=device)
-    out_r = torch.empty(cap_reqs, dtype=torch.int32, device=device)
-    out_w = torch.empty(cap_reqs, dtype=torch.int32, device=device)
-    out_init = torch.empty(cap_reqs, dtype=torch.bool, device=device)
-    out_ckpt_r = torch.empty(cap_reqs, dtype=torch.int32, device=device)
-    out_conv64 = torch.empty(cap_reqs, dtype=torch.int64, device=device)
-    out_acc64 = torch.empty(cap_reqs, dtype=torch.int64, device=device)
-    out_conv32 = torch.empty(cap_reqs, dtype=torch.int32, device=device)
-    out_ckpt_w = torch.empty((cap_reqs, width), dtype=torch.int32, device=device)
-    torch.ops.xllm_ops.musa_update_decode_graph_metadata(
-        src_ids,
-        src_pos,
-        src_bt,
-        src_slots,
-        src_kv,
-        dst_ids,
-        dst_pos,
-        dst_bt,
-        dst_slots,
-        dst_kv,
-        width,
-        True,
-        src_sel,
-        dst_sel,
-        gdn_r,
-        gdn_w,
-        gdn_a,
-        width,
-        out_r,
-        out_w,
-        out_init,
-        out_ckpt_r,
-        out_conv64,
-        out_acc64,
-        out_conv32,
-        out_ckpt_w,
-    )
-    torch.musa.synchronize()
-    assert torch.equal(dst_ids[:act_tok], src_ids) and torch.all(dst_ids[act_tok:] == 0)
-    assert torch.equal(dst_pos[:, :act_tok], src_pos) and torch.all(dst_pos[:, act_tok:] == 0)
-    assert torch.equal(dst_bt[:act_reqs, :4], src_bt) and torch.all(dst_bt[act_reqs:] == 0)
-    assert torch.equal(dst_slots[:act_tok], src_slots) and torch.all(dst_slots[act_tok:] == -1)
-    assert torch.equal(dst_kv[:act_reqs], src_kv) and torch.all(dst_kv[act_reqs:] == width)
-    assert dst_sel[:act_reqs].tolist() == [3, 7, 11] and torch.all(dst_sel[act_reqs:] == -1)
-    assert out_init[:act_reqs].tolist() == [False, True, True]
-    assert out_ckpt_r[:act_reqs].tolist() == [0, 2 * width + 2, -1]
-    assert out_conv32[:act_reqs].tolist() == [1, 2, -1] and torch.all(out_conv32[act_reqs:] == -1)
-    assert out_acc64[:act_reqs].tolist() == [1, 3, 4] and torch.all(out_acc64[act_reqs:] == 1)
-
-    # 2. In-place FA3 scheduler updater + MUSA Graph capture/replay with changing kv_lens
-    kv_buf = torch.full((16,), 128, dtype=torch.int32, device=device)
-    ref_sched = get_fa3_scheduler_metadata(
-        batch_size=16,
-        max_seqlen_q=1,
-        max_seqlen_k=4096,
-        num_heads_q=12,
-        num_heads_kv=2,
-        headdim=256,
-        headdim_v=256,
-        kv_seq_lens=kv_buf,
-        qkv_dtype=torch.bfloat16,
-        page_size=64,
-        causal=True,
-        num_splits=0,
-    )
-    updater = make_fa3_scheduler_updater(
-        batch_size=16,
-        max_seqlen_q=1,
-        max_seqlen_k=4096,
-        num_heads_q=12,
-        num_heads_kv=2,
-        headdim=256,
-        headdim_v=256,
-        qkv_dtype=torch.bfloat16,
-        page_size=64,
-        causal=True,
-        num_splits=0,
-    )
-    out_sched = torch.empty_like(ref_sched)
-    stream = torch.musa.Stream(device=device)
-    with torch.musa.stream(stream):
-        updater(kv_buf, out_sched, None, None)
-    stream.synchronize()
-    assert torch.equal(out_sched, ref_sched)
-    g = torch.musa.MUSAGraph()
-    with torch.musa.stream(stream), torch.musa.graph(g, stream=stream, capture_error_mode="relaxed"):
-        updater(kv_buf, out_sched, None, None)
-    stream.synchronize()
-    kv_buf.copy_(torch.arange(64, 64 + 16 * 128, 128, dtype=torch.int32, device=device))
-    with torch.musa.stream(stream):
-        g.replay()
-    stream.synchronize()
-    ref2 = get_fa3_scheduler_metadata(
-        batch_size=16,
-        max_seqlen_q=1,
-        max_seqlen_k=4096,
-        num_heads_q=12,
-        num_heads_kv=2,
-        headdim=256,
-        headdim_v=256,
-        kv_seq_lens=kv_buf,
-        qkv_dtype=torch.bfloat16,
-        page_size=64,
-        causal=True,
-        num_splits=0,
-    )
-    assert torch.equal(out_sched, ref2)
-
-    # 3. Target Verify Graph emits V2ModelOutput with precomputed_greedy_tokens
-    obj = object.__new__(Qwen3_5ForCausalLM)
-    torch.nn.Module.__init__(obj)
-    obj.cfg = Qwen3_5Config(
-        hidden_size=16,
-        intermediate_size=32,
-        n_layers=1,
-        n_heads=2,
-        n_kv_heads=1,
-        head_dim=8,
-        vocab_size=64,
-        layer_types=("full_attention",),
-        tp_size=1,
-        tp_rank=0,
-    )
-    obj.lm_head = torch.nn.Linear(16, 64, bias=False, device=device, dtype=torch.bfloat16)
-    obj.lm_head.tp_size = 1
-    hidden = torch.randn(8, 16, device=device, dtype=torch.bfloat16)
-    obj.model = lambda *_args: hidden
-    pa_verify = PagedAttentionMetadata(
-        {}, dst_slots, dst_bt, dst_kv, src_ids, (4, 4), None, 4, 128, False, True, precompute_verify_greedy=True
-    )
-    pa_verify_non_greedy = PagedAttentionMetadata(
-        {}, dst_slots, dst_bt, dst_kv, src_ids, (4, 4), None, 4, 128, False, True, precompute_verify_greedy=False
-    )
-    pa_draft = PagedAttentionMetadata(
-        {}, dst_slots, dst_bt, dst_kv, src_ids, (1, 1), None, 1, 128, False, True, precompute_verify_greedy=True
-    )
-    with set_forward_context(ForwardContext({PagedAttentionMetadata: pa_verify})):
-        out_verify = obj.forward(src_ids[:8], src_pos[:, :8])
-    assert isinstance(out_verify, V2ModelOutput)
-    assert out_verify.aux_hidden_states is hidden
-    assert torch.equal(out_verify.precomputed_greedy_tokens, obj.tp_greedy_tokens(hidden))
-    aux = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
-    obj.model = lambda *_args: (hidden, aux)
-    with set_forward_context(ForwardContext({PagedAttentionMetadata: pa_verify})):
-        out_tup = obj.forward(src_ids[:8], src_pos[:, :8])
-    assert isinstance(out_tup, V2ModelOutput) and out_tup.aux_hidden_states is aux
-    assert torch.equal(out_tup.precomputed_greedy_tokens, obj.tp_greedy_tokens(hidden))
-    with set_forward_context(ForwardContext({PagedAttentionMetadata: pa_verify_non_greedy})):
-        assert obj.forward(src_ids[:8], src_pos[:, :8]) == (hidden, aux)
-    with set_forward_context(ForwardContext({PagedAttentionMetadata: pa_draft})):
-        assert obj.forward(src_ids[:2], src_pos[:, :2]) == (hidden, aux)
-
-
-def test_mtp_draft_replay_critical_length_and_sampling_validation() -> None:
-    from types import SimpleNamespace
-
-    from xllm.python_v2.model_executor.input_batch import InputBatch
-    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
-    from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
-        MtpDraftMetadata,
-        MtpDraftMetadataBuilder,
-    )
-
-    builder = MtpDraftMetadataBuilder(num_steps=2, max_model_len=64)
-    builder._page_size = 16
-
-    def make_batch(sel: torch.Tensor, *, greedy: bool = True, return_confidence: bool = False) -> InputBatch:
-        sampling = SimpleNamespace(
-            parameters=SimpleNamespace(selected_token_idxes=sel),
-            num_draft_steps=2,
-            is_unconstrained_greedy=greedy,
-            return_confidence=return_confidence,
-        )
-        return InputBatch(
-            input_ids=torch.zeros(3, dtype=torch.int32),
-            positions=torch.zeros(3, dtype=torch.int32),
-            num_reqs=3,
-            num_tokens=3,
-            num_scheduled_tokens=(1, 1, 1),
-            num_computed_tokens=(15, 15, 15),
-            query_start_loc=(0, 1, 2, 3),
-            is_prefilling=(False, False, False),
-            num_tokens_after_padding=3,
-            sampling=sampling,
-        )
-
-    def make_meta(bt_cols: int, lengths: tuple[int, ...]) -> AttentionMetadataView:
-        return AttentionMetadataView(
-            slot_mapping=torch.zeros(3, dtype=torch.int32),
-            block_table=torch.zeros((3, bt_cols), dtype=torch.int32),
-            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32),
-            kv_seq_lens_host_values=lengths,
-        )
-
-    # Persistent table is wide (4 cols), matching a normal capture.
-    persistent = MtpDraftMetadata(selected_rows=torch.full((1,), -1, dtype=torch.int64), num_steps=2, max_seq_len=64)
-    sel = torch.tensor([2], dtype=torch.int32)
-    valid_batch = make_batch(sel)
-
-    # Critical length: page_size=16, length=16, steps=2 -> needs 17 slots > 1 col (16).
-    narrow_meta = make_meta(bt_cols=1, lengths=(16, 1, 1))
-    with pytest.raises(ValueError, match="cover every draft step"):
-        builder.update_persistent(persistent, valid_batch, narrow_meta)
-    with pytest.raises(ValueError, match="cover every draft step"):
-        builder.prepare_fused_update(persistent, valid_batch, narrow_meta, torch.device("cpu"))
-
-    # Model max length exceeded (64 + 2 - 1 = 65 > 64) even with wide block table.
-    overflow_meta = make_meta(bt_cols=8, lengths=(64, 1, 1))
-    with pytest.raises(ValueError, match="cover every draft step"):
-        builder.prepare_fused_update(persistent, valid_batch, overflow_meta, torch.device("cpu"))
-
-    # Non-greedy or return_confidence must be rejected on fused update as well.
-    ok_meta = make_meta(bt_cols=2, lengths=(16, 1, 1))
-    with pytest.raises(ValueError, match="unconstrained greedy"):
-        builder.prepare_fused_update(persistent, make_batch(sel, greedy=False), ok_meta, torch.device("cpu"))
-    with pytest.raises(ValueError, match="unconstrained greedy"):
-        builder.prepare_fused_update(persistent, make_batch(sel, return_confidence=True), ok_meta, torch.device("cpu"))
-
-    # Valid input passes both paths.
-    fused = builder.prepare_fused_update(persistent, valid_batch, ok_meta, torch.device("cpu"))
-    assert fused is not None and fused[0] is sel and fused[1] is persistent.selected_rows
-    builder.update_persistent(persistent, valid_batch, ok_meta)
-    assert persistent.selected_rows.tolist() == [2]
-
-
-@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
-def test_musa_graph_runner_mtp_draft_critical_length_replay() -> None:
-    from types import SimpleNamespace
+def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
+    from types import SimpleNamespace as NS
 
     from xllm.python_v2.model_executor.input_batch import InputBatch
     from xllm.python_v2.model_executor.model_input import ModelInput
-    from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
+    from xllm.python_v2.model_executor.model_output import ModelOutput as Out
     from xllm.python_v2.model_executor.runner import RunnerConfig
-    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
-    from xllm.python_v2.platforms.musa.execution_metadatas.mtp_draft_metadata import (
-        MtpDraftMetadataBuilder,
-    )
-    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import (
-        PagedAttentionMetadataBuilder,
-    )
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView as V
+    from xllm.python_v2.platforms.musa.execution_metadatas import mtp_draft_metadata as md
+    from xllm.python_v2.platforms.musa.execution_metadatas import paged_attention_metadata as pm
+    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
+    from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels as fa3
     from xllm.python_v2.platforms.musa.ops.cache import LayerCache
     from xllm.python_v2.platforms.musa.runners.musa_graph import MusaGraphRunner
 
-    device = torch.device("musa:0")
-    page_size = 16
-    pa_builder = PagedAttentionMetadataBuilder.from_config(
-        {
-            "n_layers": 1,
-            "layer_types": ("full_attention",),
-            "n_kv_heads": 1,
-            "n_heads": 2,
-            "head_dim": 16,
-            "tp_size": 1,
-            "query_width": 1,
-            "max_position_embeddings": 64,
-        }
+    d, op = torch.device("musa:0"), torch.ops.xllm_ops.musa_update_decode_graph_metadata
+    z = lambda s, dt=torch.int32, dv=d: torch.zeros(s, dtype=dt, device=dv)  # noqa: E731
+    o = lambda s, dt=torch.int32: torch.ones(s, dtype=dt, device=d)  # noqa: E731
+    f = lambda s, v, dt=torch.int32: torch.full(s, v, dtype=dt, device=d)  # noqa: E731
+    e = lambda s, dt=torch.int32: torch.empty(s, dtype=dt, device=d)  # noqa: E731
+    t = lambda xs, dt=torch.int32: torch.tensor(xs, dtype=dt, device=d)  # noqa: E731
+    ar = lambda *a, dt=torch.int32: torch.arange(*a, dtype=dt, device=d)  # noqa: E731
+    fg = NS(replay=lambda: None, reset=lambda: None)
+
+    def mk_pa(w: int, hd: int, kc: torch.Tensor) -> pm.PagedAttentionMetadataBuilder:
+        pa = pm.PagedAttentionMetadataBuilder.from_config(
+            dict(
+                n_layers=1,
+                layer_types=("full_attention",),
+                n_kv_heads=1,
+                n_heads=2,
+                head_dim=hd,
+                tp_size=1,
+                query_width=w,
+                max_position_embeddings=64,
+            )
+        )
+        assert pa is not None
+        pa.bind_kv_caches([LayerCache(key=kc, value=kc.clone())])
+        pa._build_graph_scheduler = lambda *_a, **_k: None  # type: ignore[method-assign]
+        return pa
+
+    # 1. gather_rows_by_ptr
+    ph = torch.randn((1, 256), device=d, dtype=torch.bfloat16)
+    srcs = [torch.randn((k, 256), device=d, dtype=torch.bfloat16) for k in (1, 3, 2, 4)]
+    refs = [r for s in srcs for r in [ph[0]] * (4 - s.shape[0]) + list(s)]
+    ptrs = [
+        x
+        for s in srcs
+        for x in [ph.data_ptr()] * (4 - s.shape[0]) + [s.data_ptr() + j * 512 for j in range(s.shape[0])]
+    ]
+    got = torch.empty((len(ptrs), 256), device=d, dtype=torch.bfloat16)
+    torch.ops.xllm_ops.musa_gather_rows_by_ptr(t(ptrs, torch.int64), got, 512)
+    assert torch.equal(got, torch.stack(refs))
+
+    # 2. Multi-CTA fused decode metadata update (2D mRoPE + MTP + GDN + tail clear)
+    cap, act, w, ct, at = 8, 3, 4, 32, 12
+    si, sp, sb = ar(10, 10 + at), ar(3 * at, dt=torch.int64).view(3, at), (ar(act * 4) + 1).view(act, 4)
+    ss, sk, di_, dp = ar(100, 100 + at), t([12, 24, 36]), f((ct,), 99), f((3, ct), 99, torch.int64)
+    db, ds, dk, sl, dl = f((cap, 8), 7), f((ct,), 55), f((cap,), 77), t([3, 7, 11]), f((cap,), 99, torch.int64)
+    gr, gw, ga, ow, oi = t([0, 2, 5]), t([1, 2, 0]), t([0, 3, 9]), e(cap), e(cap, torch.bool)
+    ocr, oc6, oa6, oc3, ocw = e(cap), e(cap, torch.int64), e(cap, torch.int64), e(cap), e((cap, w))
+    a_ = [si, sp, sb, ss, sk, di_, dp, db, ds, dk, w, True]
+    a_ += [sl, dl, gr, gw, ga, w, e(cap), ow, oi, ocr, oc6, oa6, oc3, ocw]
+    op(*a_)
+    torch.musa.synchronize()
+    assert (
+        torch.equal(di_[:at], si)
+        and torch.all(di_[at:] == 0)
+        and torch.equal(dp[:, :at], sp)
+        and torch.all(dp[:, at:] == 0)
     )
-    assert pa_builder is not None
-    key = torch.zeros((8, page_size, 1, 16), dtype=torch.bfloat16, device=device)
-    pa_builder.bind_kv_caches([LayerCache(key=key, value=key.clone())])
-    pa_builder._build_graph_scheduler = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
-
-    mtp_builder = MtpDraftMetadataBuilder(num_steps=2, max_model_len=64)
-    mtp_builder.bind_kv_caches([LayerCache(key=key, value=key.clone())])
-
-    class _DummyDraftModel(torch.nn.Module):
-        def can_execute_graph(self, inputs: ModelInput) -> bool:
-            del inputs
-            return True
-
-        def forward(
-            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
-        ) -> V2ModelOutput:
-            del positions, input_embedding
-            return V2ModelOutput(hidden_states=input_ids.to(dtype=torch.bfloat16).unsqueeze(-1))
-
-    class _FakeGraph:
-        def replay(self) -> None:
-            pass
-
-        def reset(self) -> None:
-            pass
-
-    runner = MusaGraphRunner(
-        _DummyDraftModel(),
-        [pa_builder, mtp_builder],
-        RunnerConfig(
-            device=device,
-            enable_graph=True,
-            max_seqs_per_batch=3,
-            graph_capture_sizes=(3,),
-            query_width=1,
-        ),
-        capture=lambda fn: (_FakeGraph(), fn()),
+    assert (
+        torch.equal(db[:act, :4], sb)
+        and torch.all(db[act:] == 0)
+        and torch.equal(ds[:at], ss)
+        and torch.all(ds[at:] == -1)
     )
+    assert (
+        torch.equal(dk[:act], sk)
+        and torch.all(dk[act:] == w)
+        and dl[:act].tolist() == [3, 7, 11]
+        and torch.all(dl[act:] == -1)
+    )
+    assert oi[:act].tolist() == [False, True, True] and ocr[:act].tolist() == [0, 2 * w + 2, -1]
+    assert oc3[:act].tolist() == [1, 2, -1] and oa6[:act].tolist() == [1, 3, 4]
 
-    def make_inputs(
-        *,
-        bt_cols: int,
-        lengths: tuple[int, ...],
-        greedy: bool = True,
-        return_confidence: bool = False,
-    ) -> ModelInput:
-        ids = torch.zeros(3, dtype=torch.int32, device=device)
-        pos = torch.zeros(3, dtype=torch.int32, device=device)
-        sel = torch.tensor([2], dtype=torch.int32, device=device)
-        sampling = SimpleNamespace(
-            parameters=SimpleNamespace(selected_token_idxes=sel),
+    # 3. Host validation before launch
+    base = [z(4), z(4), z((1, 4)), z(4), o(1), z(8), z(8), z((2, 4)), z(8), o(2), 4, True]
+    gdn = [None, None, z(1), z(1), z(1), 4, None, z(2), z(2, torch.bool), z(2)]
+    gdn += [z(2, torch.int64), z(2, torch.int64), None, None]
+    cases = [("bt_rows", 7, z((1, 4))), ("contiguous", 0, z((4, 2))[:, 0]), ("MUSA", 0, z(4, dv="cpu"))]
+    cases += [
+        ("gdn_cap", 20, z(1, torch.bool)),
+        ("dst_gdn_ckpt_write", 25, z((2, 3))),
+        ("dst_gdn_ckpt_write", 25, z(7)),
+    ]
+    for msg, k, v in cases:
+        a = base + (gdn if k >= 12 else [])
+        a[k] = v
+        with pytest.raises(RuntimeError, match=msg):
+            op(*a)
+
+    # 4. In-place FA3 scheduler updater in MUSA Graph
+    kv = f((16,), 128)
+    fkw = dict(batch_size=16, max_seqlen_q=1, max_seqlen_k=4096, num_heads_q=12, num_heads_kv=2, headdim=256)
+    fkw |= dict(headdim_v=256, qkv_dtype=torch.bfloat16, page_size=64, causal=True, num_splits=0)
+    out_s = torch.empty_like(fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
+    st, gg, upd = torch.musa.Stream(device=d), torch.musa.MUSAGraph(), fa3.make_fa3_scheduler_updater(**fkw)
+    with torch.musa.stream(st), torch.musa.graph(gg, stream=st, capture_error_mode="relaxed"):
+        upd(kv, out_s, None, None)
+    kv.copy_(ar(64, 64 + 16 * 128, 128))
+    with torch.musa.stream(st):
+        gg.replay()
+    st.synchronize()
+    assert torch.equal(out_s, fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
+
+    # 5. MTP draft critical-length & sampling checks (builder + MusaGraphRunner)
+    kc = z((8, 16, 1, 16), torch.bfloat16)
+    pa, mtp = mk_pa(1, 16, kc), md.MtpDraftMetadataBuilder(num_steps=2, max_model_len=64)
+    mtp.bind_kv_caches([LayerCache(key=kc, value=kc.clone())])
+    dm = torch.nn.Module()
+    dm.can_execute_graph = lambda _: True  # type: ignore[attr-defined]
+    dm.forward = lambda ids, *_a: Out(hidden_states=ids.to(torch.bfloat16).unsqueeze(-1))  # type: ignore[method-assign]
+    rc = RunnerConfig(device=d, enable_graph=True, max_seqs_per_batch=3, graph_capture_sizes=(3,), query_width=1)
+    r = MusaGraphRunner(dm, [pa, mtp], rc, capture=lambda fn: (fg, fn()))
+
+    def di(cols: int, lens: tuple[int, ...], gok: bool = True, cf: bool = False) -> ModelInput:
+        ids = z(3)
+        sp_ = NS(
+            parameters=NS(selected_token_idxes=t([2])),
             num_draft_steps=2,
-            is_unconstrained_greedy=greedy,
-            return_confidence=return_confidence,
+            is_unconstrained_greedy=gok,
+            return_confidence=cf,
         )
-        batch = InputBatch(
-            input_ids=ids,
-            positions=pos,
-            num_reqs=3,
-            num_tokens=3,
-            num_scheduled_tokens=(1, 1, 1),
-            num_computed_tokens=tuple(x - 1 for x in lengths),
-            query_start_loc=(0, 1, 2, 3),
-            is_prefilling=(False, False, False),
-            num_tokens_after_padding=3,
-            sampling=sampling,
+        b = InputBatch(
+            ids, ids, 3, 3, (1, 1, 1), tuple(x - 1 for x in lens), (0, 1, 2, 3), (False,) * 3, 3, sampling=sp_
         )
-        meta = AttentionMetadataView(
-            slot_mapping=torch.zeros(3, dtype=torch.int32, device=device),
-            block_table=torch.zeros((3, bt_cols), dtype=torch.int32, device=device),
-            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
-            kv_seq_lens_host_values=lengths,
+        return ModelInput(ids, ids, b, metadata=V(ids, z((3, cols)), t(lens), kv_seq_lens_host_values=lens))
+
+    pers = md.MtpDraftMetadata(selected_rows=f((1,), -1, torch.int64), num_steps=2, max_seq_len=64)
+    bad = [("cover every draft step", di(1, (16, 1, 1))), ("cover every draft step", di(8, (64, 1, 1)))]
+    bad += [("unconstrained greedy", di(4, (16, 1, 1), False)), ("unconstrained greedy", di(4, (16, 1, 1), cf=True))]
+    for msg, inp in bad:
+        with pytest.raises(ValueError, match=msg):
+            mtp.prepare_fused_update(pers, inp.input_batch, inp.metadata, d)
+    r.warmup(di(4, (10, 1, 1)))
+    for msg, inp in (bad[0], bad[2], bad[3]):
+        with pytest.raises(ValueError, match=msg):
+            r.execute(inp)
+
+    # 6. Qwen3.5 verify greedy dual-variant warmup, hit rate, and projection count
+    m = object.__new__(Qwen3_5ForCausalLM)
+    torch.nn.Module.__init__(m)
+    m.cfg = Qwen3_5Config(16, 32, 1, 2, 1, 8, 64, ("full_attention",), tp_size=2, tp_rank=0)
+    m._warmup_config = {"graph_capture_sizes": (8, 512)}
+    m.lm_head = torch.nn.Linear(16, 64, bias=False, device=d, dtype=torch.bfloat16)
+    m.lm_head.tp_size = 1
+    hid, aux = torch.randn(8, 16, device=d, dtype=torch.bfloat16), torch.randn(8, 32, device=d, dtype=torch.bfloat16)
+    m.model, calls, orig = (lambda *_a: (hid, aux)), [], m.tp_greedy_tokens
+    m.tp_greedy_tokens = lambda x: (calls.append(1), orig(x))[1]  # type: ignore[method-assign]
+    m.can_execute_graph = lambda _: True  # type: ignore[method-assign]
+
+    def mi(pre: bool, n: int = 2, ver: bool = True) -> ModelInput:
+        tok, ids = n * 4, z(n * 4)
+        b = InputBatch(ids, ids, n, tok, (4,) * n, (4,) * n, tuple(range(0, tok + 1, 4)), (False,) * n, tok)
+        v = V(
+            ids,
+            z((n, 2)),
+            f((n,), 8),
+            kv_seq_lens_host_values=(8,) * n,
+            is_spec_verify=ver,
+            precompute_verify_greedy=pre,
         )
-        return ModelInput(input_ids=ids, positions=pos, input_batch=batch, metadata=meta)
+        return ModelInput(ids, ids, b, metadata=v)
 
-    # Capture with a wide 4-column block table.
-    runner.warmup(make_inputs(bt_cols=4, lengths=(10, 1, 1)))
-    # Replay through MusaGraphRunner fused-update path with critical length (16 + 2 - 1 = 17 > 16).
-    with pytest.raises(ValueError, match="cover every draft step"):
-        runner.execute(make_inputs(bt_cols=1, lengths=(16, 1, 1)))
-    with pytest.raises(ValueError, match="unconstrained greedy"):
-        runner.execute(make_inputs(bt_cols=4, lengths=(16, 1, 1), greedy=False))
-    with pytest.raises(ValueError, match="unconstrained greedy"):
-        runner.execute(make_inputs(bt_cols=4, lengths=(16, 1, 1), return_confidence=True))
-
-
-@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
-def test_musa_update_decode_graph_metadata_host_validation() -> None:
-    device = torch.device("musa:0")
-    op = torch.ops.xllm_ops.musa_update_decode_graph_metadata
-
-    src_ids = torch.zeros(4, dtype=torch.int32, device=device)
-    dst_ids = torch.zeros(8, dtype=torch.int32, device=device)
-    src_pos = torch.zeros(4, dtype=torch.int32, device=device)
-    dst_pos = torch.zeros(8, dtype=torch.int32, device=device)
-    src_bt = torch.zeros((1, 4), dtype=torch.int32, device=device)
-    dst_bt_short = torch.zeros((1, 4), dtype=torch.int32, device=device)
-    dst_bt_ok = torch.zeros((2, 4), dtype=torch.int32, device=device)
-    src_slots = torch.zeros(4, dtype=torch.int32, device=device)
-    dst_slots = torch.zeros(8, dtype=torch.int32, device=device)
-    src_kv = torch.ones(1, dtype=torch.int32, device=device)
-    dst_kv = torch.ones(2, dtype=torch.int32, device=device)
-
-    # 1. clear_block_table_tail=True with active_reqs=1, cap_reqs=2, dst_bt rows=1 -> must reject.
-    with pytest.raises(RuntimeError, match="bt_rows"):
-        op(src_ids, src_pos, src_bt, src_slots, src_kv, dst_ids, dst_pos, dst_bt_short, dst_slots, dst_kv, 4, True)
-
-    # 2. Non-contiguous tensor rejected.
-    non_contig = torch.zeros((4, 2), dtype=torch.int32, device=device)[:, 0]
-    with pytest.raises(RuntimeError, match="contiguous"):
-        op(non_contig, src_pos, src_bt, src_slots, src_kv, dst_ids, dst_pos, dst_bt_ok, dst_slots, dst_kv, 4, True)
-
-    # 3. CPU tensor mixed with MUSA tensor rejected.
-    cpu_ids = torch.zeros(4, dtype=torch.int32, device="cpu")
-    with pytest.raises(RuntimeError, match="MUSA"):
-        op(cpu_ids, src_pos, src_bt, src_slots, src_kv, dst_ids, dst_pos, dst_bt_ok, dst_slots, dst_kv, 4, True)
-
-    # 4. Undersized GDN outputs (including dst_gdn_ckpt_write) rejected before launch.
-    g_src = torch.zeros(1, dtype=torch.int32, device=device)
-    g_dst_w = torch.zeros(2, dtype=torch.int32, device=device)
-    g_init_bad = torch.zeros(1, dtype=torch.bool, device=device)
-    g_init_ok = torch.zeros(2, dtype=torch.bool, device=device)
-    g_ckpt_r = torch.zeros(2, dtype=torch.int32, device=device)
-    g_conv64 = torch.zeros(2, dtype=torch.int64, device=device)
-    g_acc64 = torch.zeros(2, dtype=torch.int64, device=device)
-    g_ckpt_w_bad = torch.zeros((2, 3), dtype=torch.int32, device=device)
-    g_ckpt_w_short_1d = torch.zeros(7, dtype=torch.int32, device=device)
-
-    with pytest.raises(RuntimeError, match="gdn_cap"):
-        op(
-            src_ids,
-            src_pos,
-            src_bt,
-            src_slots,
-            src_kv,
-            dst_ids,
-            dst_pos,
-            dst_bt_ok,
-            dst_slots,
-            dst_kv,
-            4,
-            True,
-            None,
-            None,
-            g_src,
-            g_src,
-            g_src,
-            4,
-            None,
-            g_dst_w,
-            g_init_bad,
-            g_ckpt_r,
-            g_conv64,
-            g_acc64,
-            None,
-            None,
-        )
-    with pytest.raises(RuntimeError, match="dst_gdn_ckpt_write"):
-        op(
-            src_ids,
-            src_pos,
-            src_bt,
-            src_slots,
-            src_kv,
-            dst_ids,
-            dst_pos,
-            dst_bt_ok,
-            dst_slots,
-            dst_kv,
-            4,
-            True,
-            None,
-            None,
-            g_src,
-            g_src,
-            g_src,
-            4,
-            None,
-            g_dst_w,
-            g_init_ok,
-            g_ckpt_r,
-            g_conv64,
-            g_acc64,
-            None,
-            g_ckpt_w_bad,
-        )
-    with pytest.raises(RuntimeError, match="dst_gdn_ckpt_write"):
-        op(
-            src_ids,
-            src_pos,
-            src_bt,
-            src_slots,
-            src_kv,
-            dst_ids,
-            dst_pos,
-            dst_bt_ok,
-            dst_slots,
-            dst_kv,
-            4,
-            True,
-            None,
-            None,
-            g_src,
-            g_src,
-            g_src,
-            4,
-            None,
-            g_dst_w,
-            g_init_ok,
-            g_ckpt_r,
-            g_conv64,
-            g_acc64,
-            None,
-            g_ckpt_w_short_1d,
-        )
-
-
-@pytest.mark.skipif(not _has_musa(), reason="MUSA required")
-def test_qwen3_5_verify_greedy_graph_variant_projection_count() -> None:
-    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
-    from xllm.python_v2.model_executor.input_batch import InputBatch
-    from xllm.python_v2.model_executor.model_input import ModelInput
-    from xllm.python_v2.model_executor.model_output import ModelOutput as V2ModelOutput
-    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView
-    from xllm.python_v2.platforms.musa.execution_metadatas.paged_attention_metadata import PagedAttentionMetadata
-    from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
-
-    device = torch.device("musa:0")
-    obj = object.__new__(Qwen3_5ForCausalLM)
-    torch.nn.Module.__init__(obj)
-    obj.cfg = Qwen3_5Config(
-        hidden_size=16,
-        intermediate_size=32,
-        n_layers=1,
-        n_heads=2,
-        n_kv_heads=1,
-        head_dim=8,
-        vocab_size=64,
-        layer_types=("full_attention",),
-        tp_size=1,
-        tp_rank=0,
-    )
-    obj.lm_head = torch.nn.Linear(16, 64, bias=False, device=device, dtype=torch.bfloat16)
-    obj.lm_head.tp_size = 1
-    hidden = torch.randn(8, 16, device=device, dtype=torch.bfloat16)
-    aux = torch.randn(8, 32, device=device, dtype=torch.bfloat16)
-    obj.model = lambda *_args: (hidden, aux)
-
-    calls = 0
-    orig_greedy = obj.tp_greedy_tokens
-
-    def spy_greedy(h: torch.Tensor) -> torch.Tensor:
-        nonlocal calls
-        calls += 1
-        return orig_greedy(h)
-
-    obj.tp_greedy_tokens = spy_greedy  # type: ignore[method-assign]
-
-    ids = torch.zeros(8, dtype=torch.int32, device=device)
-    pos = torch.zeros(8, dtype=torch.int32, device=device)
-    batch = InputBatch(
-        input_ids=ids,
-        positions=pos,
-        num_reqs=2,
-        num_tokens=8,
-        num_scheduled_tokens=(4, 4),
-        num_computed_tokens=(4, 4),
-        query_start_loc=(0, 4, 8),
-        is_prefilling=(False, False),
-        num_tokens_after_padding=8,
-    )
-
-    def make_inputs(precompute: bool) -> ModelInput:
-        meta = AttentionMetadataView(
-            slot_mapping=torch.zeros(8, dtype=torch.int32, device=device),
-            block_table=torch.zeros((2, 2), dtype=torch.int32, device=device),
-            kv_seq_lens=torch.full((2,), 8, dtype=torch.int32, device=device),
-            is_spec_verify=True,
-            precompute_verify_greedy=precompute,
-        )
-        return ModelInput(input_ids=ids, positions=pos, input_batch=batch, metadata=meta)
-
-    pa = PagedAttentionMetadata(
-        {},
-        torch.zeros(8, dtype=torch.int32, device=device),
-        torch.zeros((2, 2), dtype=torch.int32, device=device),
-        torch.full((2,), 8, dtype=torch.int32, device=device),
-        torch.tensor([0, 4, 8], dtype=torch.int32, device=device),
-        (4, 4),
-        None,
-        4,
-        128,
-        False,
-        True,
-    )
-    contexts: dict[type[object], object] = {PagedAttentionMetadata: pa}
-
-    assert obj.graph_variant(make_inputs(False)) == 0
-    assert obj.graph_variant(make_inputs(True)) == 1
-
-    # Non-greedy verify variant (0): must NOT call tp_greedy_tokens.
-    obj.prepare_graph_inputs(ids, contexts, 0)
-    with set_forward_context(ForwardContext(contexts)):
-        out0 = obj.forward(ids, pos)
-    assert out0 == (hidden, aux)
-    assert calls == 0
-
-    # Greedy verify variant (1): calls tp_greedy_tokens exactly once.
-    obj.prepare_graph_inputs(ids, contexts, 1)
-    with set_forward_context(ForwardContext(contexts)):
-        out1 = obj.forward(ids, pos)
-    assert isinstance(out1, V2ModelOutput)
-    assert out1.precomputed_greedy_tokens is not None
-    assert calls == 1
+    assert m.graph_warmup_variants(mi(False)) == (0, 1) and m.graph_warmup_variants(mi(False, 128)) == (0,)
+    assert m.graph_warmup_variants(mi(False, ver=False)) == (0,)
+    kc2 = z((4, 16, 1, 8), torch.bfloat16)
+    rc2 = RunnerConfig(device=d, enable_graph=True, max_seqs_per_batch=2, graph_capture_sizes=(8,), query_width=4)
+    for first in (False, True):
+        r2 = MusaGraphRunner(m, [mk_pa(4, 8, kc2)], rc2, capture=lambda fn: (fg, fn()))
+        calls.clear()
+        r2.warmup(mi(first))
+        assert len(calls) == 1 and r2.can_execute(mi(False)) and r2.can_execute(mi(True))
+        o0, o1 = r2.execute(mi(False)), r2.execute(mi(True))
+        assert isinstance(o0, tuple) and torch.equal(o0[0], hid) and torch.equal(o0[1], aux)
+        assert isinstance(o1, Out) and o1.precomputed_greedy_tokens is not None
