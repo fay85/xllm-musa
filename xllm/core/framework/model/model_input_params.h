@@ -300,10 +300,11 @@ struct AttentionInput {
       return true;
     }
 
-    if (musa_pinned_staging::try_stage_attention_entries(
+    if (reuse_policy == BufferReusePolicy::COPY_ON_WRITE &&
+        musa_pinned_staging::try_stage_attention_entries(
             entries,
             total_bytes,
-            reuse_policy == BufferReusePolicy::FIXED_CAPACITY,
+            /*fixed_capacity=*/false,
             target_device,
             attention_host_buffer,
             attention_device_buffer,

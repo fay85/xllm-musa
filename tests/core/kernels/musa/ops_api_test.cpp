@@ -5129,20 +5129,23 @@ TEST(MusaOpsApiTest, Dsv41Rows129To144Cap256Boundary) {
 }
 
 TEST(MusaOpsApiTest, GatherRowsByPtr) {
-  auto dev = torch::Device(torch::kPrivateUse1, 0);
-  auto src = torch::randn(
-      {4, 64}, torch::TensorOptions().device(dev).dtype(torch::kBFloat16));
-  int64_t rb = 64 * 2;
-  auto b = reinterpret_cast<int64_t>(src.data_ptr());
-  auto ptrs = torch::tensor({b + 3 * rb, b, b + 2 * rb},
-                            torch::TensorOptions().dtype(torch::kInt64))
-                  .to(dev);
-  auto out = torch::empty({3, 64}, src.options());
-  ASSERT_TRUE(gather_rows_by_ptr(ptrs, out, rb));
-  EXPECT_TRUE(torch::equal(out[0], src[3]) && torch::equal(out[1], src[0]) &&
-              torch::equal(out[2], src[2]));
-  EXPECT_THROW(gather_rows_by_ptr(ptrs, out, rb + 1), c10::Error);
+  auto d = torch::Device(torch::kPrivateUse1, 0);
+  auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(d);
+  for (auto [dt, c, rb] : {std::tuple{torch::kBFloat16, 64, 128},
+                           {torch::kInt32, 3, 12},
+                           {torch::kUInt8, 7, 7}}) {
+    auto s = torch::arange(4 * c, dt).to(d).view({4, c});
+    auto b = reinterpret_cast<int64_t>(s.data_ptr());
+    auto p = torch::tensor({b + 3 * rb, b, b + 2 * rb}, torch::kInt64).to(d);
+    auto o = torch::empty({3, c}, s.options());
+    ASSERT_TRUE(gather_rows_by_ptr(p, o, rb));
+    EXPECT_TRUE(torch::equal(o[0], s[3]) && torch::equal(o[1], s[0]) &&
+                torch::equal(o[2], s[2]));
+    EXPECT_THROW(gather_rows_by_ptr(p, o, rb + 1), c10::Error);
+  }
+  auto z = torch::empty({0, 7},
+                        torch::TensorOptions().device(d).dtype(torch::kUInt8));
+  EXPECT_TRUE(gather_rows_by_ptr(torch::empty({0}, i64), z, 7));
 }
-
 }  // namespace
 }  // namespace xllm::kernel

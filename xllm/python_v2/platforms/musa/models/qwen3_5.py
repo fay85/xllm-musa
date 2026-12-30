@@ -1379,11 +1379,16 @@ class Qwen3_5ForCausalLM(PyModelBase):
     def _supports_precompute_verify_greedy(self, inputs: ModelInput, *, rows: int | None = None) -> bool:
         metadata = inputs.metadata
         bucket_rows = inputs.input_batch.num_tokens_after_padding if rows is None else rows
-        return (
-            self.lm_head is not None
-            and (self.cfg.tp_size == 1 or 0 < bucket_rows <= 256)
-            and isinstance(metadata, AttentionMetadataView)
-            and metadata.is_spec_verify
+        if (
+            self.lm_head is None
+            or not (self.cfg.tp_size == 1 or 0 < bucket_rows <= 256)
+            or not isinstance(metadata, AttentionMetadataView)
+            or not metadata.is_spec_verify
+        ):
+            return False
+        head_tp = int(getattr(self.lm_head, "tp_size", self.cfg.tp_size))
+        return head_tp <= 1 or distributed.can_graph_tp_argmax(
+            self.lm_head.weight.device, bucket_rows, self.lm_head.weight.shape[0], self.lm_head.weight.dtype, head_tp
         )
 
     def _should_precompute_verify_greedy(self, inputs: ModelInput, *, rows: int | None = None) -> bool:

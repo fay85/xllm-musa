@@ -290,6 +290,7 @@ class MusaGraphRunner:
         proposal = bool(getattr(inputs.metadata, "use_dflash_proposal_attention", False))
         eligible = (
             verify == (width > 1 and not bool(self.config.model_config.get("is_draft_engine", False)))
+            and inputs.input_ids.shape[0] == batch.num_tokens
             and inputs.positions.shape[-1] == batch.num_tokens
             and batch.num_tokens > 0
             and (batch.is_dummy or batch.num_tokens == batch.num_reqs * width)
@@ -374,20 +375,27 @@ class MusaGraphRunner:
         pa_ctx = entry.contexts.get(PagedAttentionMetadata)
         if pa_builder is None or not isinstance(pa_ctx, PagedAttentionMetadata):
             return False
+        batch = inputs.input_batch
         device = inputs.input_ids.device
         if (
             not inputs.input_ids.is_contiguous()
             or not inputs.positions.is_contiguous()
+            or inputs.positions.device != device
             or inputs.input_ids.dtype not in (torch.int32, torch.int64)
             or inputs.positions.dtype not in (torch.int32, torch.int64)
             or inputs.positions.ndim not in (1, 2)
             or inputs.positions.ndim != entry.inputs.positions.ndim
+            or inputs.input_ids.shape[0] != batch.num_tokens
+            or inputs.positions.shape[-1] != batch.num_tokens
             or inputs.input_ids.shape[0] > entry.inputs.input_ids.shape[0]
             or inputs.positions.shape[-1] > entry.inputs.positions.shape[-1]
         ):
             return False
+        if inputs.input_embedding is not None:
+            dst_emb_chk = entry.inputs.input_embedding
+            if dst_emb_chk is None or inputs.input_embedding.shape[0] > dst_emb_chk.shape[0]:
+                raise ValueError("MUSA graph input exceeds its captured shape")
 
-        batch = inputs.input_batch
         pa_update = pa_builder.prepare_fused_update(pa_ctx, batch, metadata, device)
         if pa_update is None:
             return False
@@ -411,7 +419,6 @@ class MusaGraphRunner:
             for tensor in (
                 inputs.input_ids,
                 inputs.positions,
-                inputs.input_embedding,
                 pa_update.src_bt,
                 pa_update.src_slots,
                 pa_update.src_kv,
@@ -422,28 +429,6 @@ class MusaGraphRunner:
             ):
                 if tensor is not None:
                     tensor.record_stream(self._stream)
-
-        if inputs.input_embedding is not None:
-            dst_emb = entry.inputs.input_embedding
-            assert dst_emb is not None
-            count = inputs.input_embedding.shape[0]
-            if count > dst_emb.shape[0]:
-                raise ValueError("MUSA graph input exceeds its captured shape")
-            if count == dst_emb.shape[0]:
-                dst_emb.copy_(inputs.input_embedding)
-            else:
-                dst_emb.narrow(0, 0, count).copy_(inputs.input_embedding)
-                dst_emb.narrow(0, count, dst_emb.shape[0] - count).zero_()
-
-        padding = entry.inputs.input_batch.is_padding
-        num_tokens = batch.num_tokens
-        if num_tokens != entry.last_num_tokens:
-            if num_tokens == padding.numel():
-                padding.zero_()
-            else:
-                padding.fill_(True)
-                padding[:num_tokens].fill_(False)
-            entry.last_num_tokens = num_tokens
 
         fused_op(
             inputs.input_ids,
@@ -473,6 +458,28 @@ class MusaGraphRunner:
             None if gdn_update is None else gdn_update.dst_conv_i32,
             None if gdn_update is None else gdn_update.dst_ckpt_write,
         )
+
+        if inputs.input_embedding is not None:
+            dst_emb = entry.inputs.input_embedding
+            assert dst_emb is not None
+            if cross_stream and self._stream is not None:
+                inputs.input_embedding.record_stream(self._stream)
+            count = inputs.input_embedding.shape[0]
+            if count == dst_emb.shape[0]:
+                dst_emb.copy_(inputs.input_embedding)
+            else:
+                dst_emb.narrow(0, 0, count).copy_(inputs.input_embedding)
+                dst_emb.narrow(0, count, dst_emb.shape[0] - count).zero_()
+
+        padding = entry.inputs.input_batch.is_padding
+        num_tokens = batch.num_tokens
+        if num_tokens != entry.last_num_tokens:
+            if num_tokens == padding.numel():
+                padding.zero_()
+            else:
+                padding.fill_(True)
+                padding[:num_tokens].fill_(False)
+            entry.last_num_tokens = num_tokens
         pa_builder.finish_fused_update(pa_ctx, batch, pa_update)
         prepare = getattr(self.model, "prepare_graph_inputs", None)
         if prepare is not None:

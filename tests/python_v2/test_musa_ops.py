@@ -4911,18 +4911,8 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
     fg = NS(replay=lambda: None, reset=lambda: None)
 
     def mk_pa(w: int, hd: int, kc: torch.Tensor) -> pm.PagedAttentionMetadataBuilder:
-        pa = pm.PagedAttentionMetadataBuilder.from_config(
-            dict(
-                n_layers=1,
-                layer_types=("full_attention",),
-                n_kv_heads=1,
-                n_heads=2,
-                head_dim=hd,
-                tp_size=1,
-                query_width=w,
-                max_position_embeddings=64,
-            )
-        )
+        cfg = dict(n_layers=1, layer_types=("full_attention",), n_kv_heads=1, n_heads=2, head_dim=hd, tp_size=1)
+        pa = pm.PagedAttentionMetadataBuilder.from_config(cfg | dict(query_width=w, max_position_embeddings=64))
         assert pa is not None
         pa.bind_kv_caches([LayerCache(key=kc, value=kc.clone())])
         pa._build_graph_scheduler = lambda *_a, **_k: None  # type: ignore[method-assign]
@@ -4947,6 +4937,8 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
     assert dl[:act].tolist() == [3, 7, 11] and torch.all(dl[act:] == -1)
     assert oi[:act].tolist() == [False, True, True] and ocr[:act].tolist() == [0, 2 * w + 2, -1]
     assert oc3[:act].tolist() == [1, 2, -1] and oa6[:act].tolist() == [1, 3, 4]
+    assert ow[:act].tolist() == [1, 2, 0] and oc6[:act].tolist() == [1, 2, -1] and ocw[0].tolist() == [4, 5, 6, 7]
+    op(z(0), z((3, 0), torch.int64), z((0, 3)), z(0), z(0), di_, dp, db, ds, dk, w, False)
 
     # 3. Host validation before launch
     base = [z(4), z(4), z((1, 4)), z(4), o(1), z(8), z(8), z((2, 4)), z(8), o(2), 4, True]
@@ -4966,9 +4958,8 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
             op(*a)
 
     # 4. In-place FA3 scheduler updater in MUSA Graph
-    kv = f((16,), 128)
-    fkw = dict(batch_size=16, max_seqlen_q=1, max_seqlen_k=4096, num_heads_q=12, num_heads_kv=2, headdim=256)
-    fkw |= dict(headdim_v=256, qkv_dtype=torch.bfloat16, page_size=64, causal=True, num_splits=0)
+    kv, fkw = f((16,), 128), dict(batch_size=16, max_seqlen_q=1, max_seqlen_k=4096, num_heads_q=12, num_heads_kv=2)
+    fkw |= dict(headdim=256, headdim_v=256, qkv_dtype=torch.bfloat16, page_size=64, causal=True, num_splits=0)
     out_s = torch.empty_like(fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
     st, gg, upd = torch.musa.Stream(device=d), torch.musa.MUSAGraph(), fa3.make_fa3_scheduler_updater(**fkw)
     assert upd is not None and fa3.make_fa3_scheduler_updater(window_size=(0, 0), **fkw) is None
@@ -5052,10 +5043,14 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
         assert len(calls) == 1 and r2.can_execute(mi(False)) and r2.can_execute(mi(True))
         o0, o1 = r2.execute(mi(False)), r2.execute(mi(True))
         assert isinstance(o0, tuple) and torch.equal(o0[0], hid) and torch.equal(o0[1], aux)
-        assert isinstance(o1, Out) and o1.precomputed_greedy_tokens is not None
+        assert isinstance(o1, Out) and torch.equal(o1.aux_hidden_states, aux)
+        assert torch.equal(o1.precomputed_greedy_tokens, orig(hid))
     rc3 = RunnerConfig(
         device=d, enable_graph=True, max_seqs_per_batch=128, graph_capture_sizes=(240, 264), query_width=3
     )
     r3, _ = MusaGraphRunner(m, [mk_pa(3, 8, kc2)], rc3, capture=lambda fn: (fg, fn())), calls.clear()
     r3.warmup(mi(False, 88, w=3))
     assert not calls and r3.can_execute(mi(False, 85, w=3)) and r3.can_execute(mi(True, 85, w=3))
+    assert isinstance(r3.execute(mi(True, 85, w=3)), tuple) and m.graph_warmup_variants(
+        mi(False, 80, w=3), rows=240
+    ) == (0, 1)
