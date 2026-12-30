@@ -4995,10 +4995,11 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
     fkw |= dict(headdim_v=256, qkv_dtype=torch.bfloat16, page_size=64, causal=True, num_splits=0)
     out_s = torch.empty_like(fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
     st, gg, upd = torch.musa.Stream(device=d), torch.musa.MUSAGraph(), fa3.make_fa3_scheduler_updater(**fkw)
+    assert upd is not None and fa3.make_fa3_scheduler_updater(window_size=(0, 0), **fkw) is None
     with torch.musa.stream(st), torch.musa.graph(gg, stream=st, capture_error_mode="relaxed"):
         upd(kv, out_s, None, None)
-    kv.copy_(ar(64, 64 + 16 * 128, 128))
     with torch.musa.stream(st):
+        kv.copy_(ar(64, 64 + 16 * 128, 128))
         gg.replay()
     st.synchronize()
     assert torch.equal(out_s, fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
@@ -5049,9 +5050,9 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
     m.tp_greedy_tokens = lambda x: (calls.append(1), orig(x))[1]  # type: ignore[method-assign]
     m.can_execute_graph = lambda _: True  # type: ignore[method-assign]
 
-    def mi(pre: bool, n: int = 2, ver: bool = True) -> ModelInput:
-        tok, ids = n * 4, z(n * 4)
-        b = InputBatch(ids, ids, n, tok, (4,) * n, (4,) * n, tuple(range(0, tok + 1, 4)), (False,) * n, tok)
+    def mi(pre: bool, n: int = 2, ver: bool = True, w: int = 4) -> ModelInput:
+        tok, ids = n * w, z(n * w)
+        b = InputBatch(ids, ids, n, tok, (w,) * n, (w,) * n, tuple(range(0, tok + 1, w)), (False,) * n, tok)
         v = V(
             ids,
             z((n, 2)),
@@ -5074,3 +5075,9 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
         o0, o1 = r2.execute(mi(False)), r2.execute(mi(True))
         assert isinstance(o0, tuple) and torch.equal(o0[0], hid) and torch.equal(o0[1], aux)
         assert isinstance(o1, Out) and o1.precomputed_greedy_tokens is not None
+    rc3 = RunnerConfig(
+        device=d, enable_graph=True, max_seqs_per_batch=128, graph_capture_sizes=(240, 264), query_width=3
+    )
+    r3, _ = MusaGraphRunner(m, [mk_pa(3, 8, kc2)], rc3, capture=lambda fn: (fg, fn())), calls.clear()
+    r3.warmup(mi(False, 88, w=3))
+    assert not calls and r3.can_execute(mi(False, 85, w=3)) and r3.can_execute(mi(True, 85, w=3))

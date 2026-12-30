@@ -14,11 +14,13 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from threading import Lock
-from typing import Iterator, Protocol, cast
+from typing import Any, Iterator, Protocol, cast
 
 import torch
 import torch.nn as nn
@@ -91,6 +93,21 @@ def decode_graph_capture_sizes(config: dict[str, object], query_width: int) -> t
             requests.append(request_capacity)
         requests = [size for size in requests if size <= max_requests]
     return tuple(size * query_width for size in requests)
+
+
+@lru_cache(maxsize=64)
+def _accepts_rows_kwarg(func: object) -> bool:
+    try:
+        params = inspect.signature(cast(Callable[..., Any], func)).parameters
+    except (TypeError, ValueError):
+        return False
+    return "rows" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_with_bucket_rows(fn: Callable[..., Any], inputs: ModelInput, rows: int) -> Any:
+    if _accepts_rows_kwarg(getattr(fn, "__func__", fn)):
+        return fn(inputs, rows=rows)
+    return fn(inputs)
 
 
 @dataclass
@@ -322,7 +339,7 @@ class MusaGraphRunner:
             ),
         )
         variant = getattr(self.model, "graph_variant", None)
-        return (*key, variant(inputs) if variant is not None else None), rows
+        return (*key, _call_with_bucket_rows(variant, inputs, rows) if variant is not None else None), rows
 
     @contextmanager
     def _lane(self) -> Iterator[None]:
@@ -638,7 +655,7 @@ class MusaGraphRunner:
                 inputs = self._capture_input(inputs)
             variants = getattr(self.model, "graph_warmup_variants", None)
             if variants is not None:
-                for variant in variants(inputs):
+                for variant in _call_with_bucket_rows(variants, inputs, rows):
                     extra_key = (*key[:-1], variant)
                     if extra_key != key and extra_key not in self._entries:
                         self._capture_entry(inputs, extra_key, rows)

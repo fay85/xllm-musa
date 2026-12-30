@@ -281,7 +281,7 @@ class PagedAttentionMetadataBuilder:
         self,
         kv_seq_lens: torch.Tensor,
         cu_seqlens: torch.Tensor,
-    ) -> Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None]:
+    ) -> Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None] | None:
         requests = kv_seq_lens.numel()
         kv_heads, head_dim = self._geometry
         width = self._query_width
@@ -395,14 +395,18 @@ class PagedAttentionMetadataBuilder:
         draft_step_lengths, draft_step_schedulers = self._allocate_draft_step_schedulers(
             input_batch, graph_scheduler, cu_seqlens
         )
-        draft_step_scheduler_updaters = (
+        raw_draft_updaters = (
             tuple(self._make_graph_scheduler_updater(held, cu_seqlens) for held in draft_step_lengths.unbind())
             if draft_step_lengths is not None and draft_step_schedulers and device.type == "musa"
             else ()
         )
+        all_draft_inplace = bool(raw_draft_updaters) and all(u is not None for u in raw_draft_updaters)
+        draft_step_scheduler_updaters = (
+            tuple(u for u in raw_draft_updaters if u is not None) if all_draft_inplace else ()
+        )
         in_graph_draft_schedulers = (
             bool(draft_step_schedulers)
-            and bool(draft_step_scheduler_updaters)
+            and all_draft_inplace
             and device.type == "musa"
             and hasattr(torch.ops.xllm_ops, "qwen4_update_mtp_draft_step_lengths")
         )
