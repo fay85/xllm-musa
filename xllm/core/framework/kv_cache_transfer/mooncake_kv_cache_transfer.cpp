@@ -19,6 +19,8 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <deque>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -1041,23 +1043,163 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
     keys = rotate_dst_rank(keys, kv_split_rank);
   }
 
+  std::unordered_set<std::string> failed_keys;
+  std::unordered_set<std::string> unsafe_keys;
+  const CacheNamespace cache_namespace =
+      is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
+  const bool has_completion_callback =
+      !is_spec_draft && (static_cast<bool>(completion_callback) ||
+                         has_push_completion_callback());
+
+  // Skip explicit PLAN_ONLY peers upfront so the per-layer loop and observation
+  // reporting never acquire the core lock, allocate no-op map entries, or bind
+  // no-op peers. Unnegotiated peers remain in active_keys so
+  // bind_outgoing_regions() preserves their error contract.
+  std::vector<std::string> active_keys;
+  active_keys.reserve(keys.size());
+  for (const std::string& key : keys) {
+    const KVCacheInfo& kv_info = merged_kv_infos.at(key);
+    if (!mooncake_te_->is_plan_only_peer(kv_info.dst_addr)) {
+      active_keys.push_back(key);
+    }
+  }
+
   std::unordered_map<std::string, MooncakeTransferEngine::MoveObservation>
       observations;
-  for (const auto& key : keys) {
+  observations.reserve(active_keys.size());
+  for (const auto& key : active_keys) {
     auto& observation = observations[key];
     const auto& queued = merged_kv_infos.at(key).queued_at;
     if (queued) {
       observation.started = *queued;
     }
   }
-  std::unordered_set<std::string> failed_keys;
-  std::unordered_set<std::string> unsafe_keys;
-  const CacheNamespace cache_namespace =
-      is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
-  for (int64_t layer_index = 0; layer_index < num_layers; ++layer_index) {
+
+  // When no per-layer completion callback fences rotating prefill slots, trim
+  // trailing layers with no outgoing KV regions (e.g. L21..L39 on V4.1) so
+  // transfer retirement finishes immediately after the last KV-owning layer.
+  bool all_peers_negotiated = true;
+  int64_t effective_num_layers = num_layers;
+  if (!has_completion_callback) {
+    if (active_keys.empty()) {
+      effective_num_layers = 0;
+    } else {
+      int64_t max_active_layer = -1;
+      for (const std::string& key : active_keys) {
+        const auto peer_max = mooncake_te_->max_outgoing_layer(
+            merged_kv_infos.at(key).dst_addr, cache_namespace);
+        if (!peer_max.has_value()) {
+          all_peers_negotiated = false;
+          break;
+        }
+        max_active_layer = std::max(max_active_layer, *peer_max);
+      }
+      if (all_peers_negotiated) {
+        effective_num_layers =
+            (max_active_layer < 0)
+                ? 0
+                : std::min(num_layers, max_active_layer + 1);
+      }
+    }
+  }
+
+  // Pipeline RDMA batch submissions across back-to-back layers. Spec-draft
+  // context-KV layers complete in rapid succession on GPU so pipelining cuts
+  // critical-path draft push latency in half; target layers are separated by
+  // multi-ms GPU compute and retire immediately unless explicitly overridden
+  // via XLLM_PD_MAX_INFLIGHT_BATCHES > 1 so Mooncake BatchIDs and RDMA latency
+  // metrics are not held open across GPU layer gaps.
+  static const int64_t kEnvMaxInflightBatches = []() -> int64_t {
+    const char* env_val = std::getenv("XLLM_PD_MAX_INFLIGHT_BATCHES");
+    if (env_val != nullptr && env_val[0] != '\0') {
+      const long parsed = std::strtol(env_val, nullptr, 10);
+      if (parsed >= 1 && parsed <= 128) {
+        return static_cast<int64_t>(parsed);
+      }
+    }
+    return -1;
+  }();
+  const size_t max_inflight_batches =
+      kEnvMaxInflightBatches > 0
+          ? static_cast<size_t>(kEnvMaxInflightBatches)
+          : (is_spec_draft ? 16u : 1u);
+  const bool use_pipeline = max_inflight_batches > 1 &&
+                            !has_completion_callback && layer_slots.empty() &&
+                            mooncake_te_->supports_pipelined_region_move();
+
+  struct InflightBatch {
+    std::string key;
+    MooncakeTransferEngine::PendingRegionBatch batch;
+  };
+  std::deque<InflightBatch> inflight;
+  auto record_batch_failure = [&](const std::string& key, bool unsafe) {
+    failed_keys.insert(key);
+    if (unsafe) {
+      unsafe_keys.insert(key);
+    }
+  };
+  auto retire_front_blocking = [&]() {
+    InflightBatch item = std::move(inflight.front());
+    inflight.pop_front();
+    bool unsafe = false;
+    if (!mooncake_te_->retire_pending_batch(item.batch, &unsafe)) {
+      LOG(ERROR) << "Push KV byte regions failed (pipelined retire), "
+                 << "destination=" << item.batch.remote_addr
+                 << ", unsafe=" << unsafe;
+      record_batch_failure(item.key, unsafe);
+    }
+  };
+  auto drain_completed_nonblocking = [&]() {
+    while (!inflight.empty()) {
+      bool succeeded = true;
+      bool unsafe = false;
+      if (!mooncake_te_->try_retire_pending_batch(
+              inflight.front().batch, &succeeded, &unsafe)) {
+        break;
+      }
+      const std::string key = std::move(inflight.front().key);
+      const std::string dst_addr = inflight.front().batch.remote_addr;
+      inflight.pop_front();
+      if (!succeeded) {
+        LOG(ERROR) << "Push KV byte regions failed (pipelined poll), "
+                   << "destination=" << dst_addr << ", unsafe=" << unsafe;
+        record_batch_failure(key, unsafe);
+      }
+    }
+  };
+  // Always drain in-flight DMA before returning or unwinding so source KV
+  // blocks are never released while RDMA is still reading them.
+  auto inflight_guard = folly::makeGuard([&]() {
+    while (!inflight.empty()) {
+      retire_front_blocking();
+    }
+  });
+
+  for (int64_t layer_index = 0; layer_index < effective_num_layers;
+       ++layer_index) {
+    if (!has_completion_callback && all_peers_negotiated) {
+      bool any_peer_has_layer = false;
+      for (const std::string& key : active_keys) {
+        if (failed_keys.find(key) != failed_keys.end()) {
+          continue;
+        }
+        if (mooncake_te_->has_outgoing_layer(merged_kv_infos.at(key).dst_addr,
+                                             cache_namespace,
+                                             layer_index)) {
+          any_peer_has_layer = true;
+          break;
+        }
+      }
+      if (!any_peer_has_layer) {
+        if (use_pipeline) {
+          drain_completed_nonblocking();
+        }
+        continue;
+      }
+    }
     if (!layer_synchronizer->synchronize_layer(layer_index)) {
       LOG(ERROR) << "Synchronize KV cache layer failed, layer=" << layer_index;
-      for (const auto& key : keys) {
+      for (const std::string& key : active_keys) {
         if (failed_keys.insert(key).second) {
           observations.at(key).failure_stage = "layer_sync";
         }
@@ -1065,14 +1207,22 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
       if (!is_spec_draft) {
         notify_push_completion(layer_index, false, completion_callback);
       }
+      if (!has_completion_callback) {
+        break;
+      }
       continue;
     }
     bool layer_safe = true;
-    for (const std::string& key : keys) {
+    for (const std::string& key : active_keys) {
       if (failed_keys.find(key) != failed_keys.end()) {
         continue;
       }
       const KVCacheInfo& kv_info = merged_kv_infos.at(key);
+      if (all_peers_negotiated &&
+          !mooncake_te_->has_outgoing_layer(
+              kv_info.dst_addr, cache_namespace, layer_index)) {
+        continue;
+      }
       std::vector<ByteRegion> regions;
       const Status bind_status =
           mooncake_te_->bind_outgoing_regions(kv_info.dst_addr,
@@ -1099,21 +1249,50 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
         failed_keys.insert(key);
         continue;
       }
-      bool unsafe = false;
-      const bool success = mooncake_te_->move_memory_regions(
-          kv_info.dst_addr,
-          regions,
-          MooncakeTransferEngine::MoveOpcode::WRITE,
-          &unsafe,
-          &observations.at(key));
-      if (!success) {
-        LOG(ERROR) << "Push KV byte regions failed, layer=" << layer_index
-                   << ", destination=" << kv_info.dst_addr
-                   << ", unsafe=" << unsafe;
-        failed_keys.insert(key);
-        if (unsafe) {
-          unsafe_keys.insert(key);
-          layer_safe = false;
+      if (use_pipeline) {
+        drain_completed_nonblocking();
+        while (inflight.size() >= max_inflight_batches) {
+          retire_front_blocking();
+        }
+        if (failed_keys.find(key) != failed_keys.end()) {
+          continue;
+        }
+        std::vector<MooncakeTransferEngine::PendingRegionBatch> submitted;
+        bool unsafe = false;
+        const bool ok = mooncake_te_->submit_memory_regions_async(
+            kv_info.dst_addr,
+            regions,
+            MooncakeTransferEngine::MoveOpcode::WRITE,
+            &submitted,
+            &unsafe,
+            &observations.at(key));
+        for (auto& batch : submitted) {
+          inflight.push_back(InflightBatch{key, std::move(batch)});
+        }
+        if (!ok) {
+          LOG(ERROR) << "Push KV byte regions failed (pipelined submit), "
+                     << "layer=" << layer_index
+                     << ", destination=" << kv_info.dst_addr
+                     << ", unsafe=" << unsafe;
+          record_batch_failure(key, unsafe);
+        }
+      } else {
+        bool unsafe = false;
+        const bool success = mooncake_te_->move_memory_regions(
+            kv_info.dst_addr,
+            regions,
+            MooncakeTransferEngine::MoveOpcode::WRITE,
+            &unsafe,
+            &observations.at(key));
+        if (!success) {
+          LOG(ERROR) << "Push KV byte regions failed, layer=" << layer_index
+                     << ", destination=" << kv_info.dst_addr
+                     << ", unsafe=" << unsafe;
+          failed_keys.insert(key);
+          if (unsafe) {
+            unsafe_keys.insert(key);
+            layer_safe = false;
+          }
         }
       }
     }
@@ -1121,9 +1300,13 @@ MooncakeKVCacheTransferDefault::push_kv_blocks(
       notify_push_completion(layer_index, layer_safe, completion_callback);
     }
   }
+  while (!inflight.empty()) {
+    retire_front_blocking();
+  }
+  inflight_guard.dismiss();
   std::vector<KVTransferTaskResult> results;
   results.reserve(failed_keys.size());
-  for (const std::string& key : keys) {
+  for (const std::string& key : active_keys) {
     const bool success = failed_keys.find(key) == failed_keys.end();
     observe_transfer_span(observations.at(key), "PUSH");
     if (!success || VLOG_IS_ON(3)) {

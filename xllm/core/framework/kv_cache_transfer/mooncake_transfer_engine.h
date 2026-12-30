@@ -19,8 +19,10 @@ limitations under the License.
 #include <brpc/channel.h>
 #include <brpc/server.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -63,6 +65,11 @@ class ByteRegionBatches final {
 }  // namespace mooncake_detail
 
 namespace mooncake_transfer_internal {
+
+// Coalesce contiguous ByteRegions that share identical local/remote buffer IDs
+// and adjacent byte offsets across adjacent KV cache blocks.
+std::vector<ByteRegion> coalesce_contiguous_byte_regions(
+    const std::vector<ByteRegion>& regions);
 
 Status build_kv_transfer_requests(
     const std::vector<mooncake::TransferMetadata::BufferDesc>& local_registered,
@@ -132,6 +139,13 @@ class MooncakeTransferEngineCore {
   bool has_outgoing_plan(const std::string& remote_addr,
                          CacheNamespace cache_namespace) const;
   bool has_reshard_plan(const std::string& remote_addr) const;
+  bool is_plan_only_peer(const std::string& remote_addr) const;
+  std::optional<int64_t> max_outgoing_layer(
+      const std::string& remote_addr,
+      CacheNamespace cache_namespace) const;
+  bool has_outgoing_layer(const std::string& remote_addr,
+                          CacheNamespace cache_namespace,
+                          int64_t layer_id) const;
   Status bind_outgoing_regions(const std::string& remote_addr,
                                const std::vector<KVTransferMapping>& mappings,
                                CacheNamespace cache_namespace,
@@ -185,13 +199,23 @@ class MooncakeTransferEngineCore {
     SegmentHandle handle = static_cast<SegmentHandle>(-1);
     int32_t ref_count = 0;
   };
+  // Pre-indexed read-only view of a ReshardPlanTemplate built once at peer link
+  // time so hot-path layer binds avoid deep-copying the template under mutex_
+  // or scanning unrelated layers.
+  struct IndexedReshardPlan {
+    ReshardPlanTemplate full_plan;
+    std::array<std::unordered_map<int64_t, ReshardPlanTemplate>, 2> layer_plans;
+    std::array<int64_t, 2> max_layer_id{{-1, -1}};
+    std::array<bool, 2> has_namespace{{false, false}};
+  };
+
   // PLAN_ONLY stores identity only; ACTIVE also owns a plan and session.
   // The plan may be empty for a receiving peer with no reverse transfer.
   struct CachePeerLink {
     std::string destination_incarnation;
     uint64_t destination_layout_generation = 0;
     CachePeerMode mode = CachePeerMode::PLAN_ONLY;
-    std::optional<ReshardPlanTemplate> plan;
+    std::shared_ptr<const IndexedReshardPlan> plan;
     bool holds_session = false;
   };
   std::unordered_map<std::string, SessionInfo> handles_;
@@ -221,12 +245,19 @@ class MooncakeTransferEngine {
                       Clock::time_point end,
                       const std::vector<TransferRequest>& entries,
                       const char* failure) {
-      if (!first_submit) {
+      if (!first_submit || submit < *first_submit) {
         first_submit = submit;
       }
-      last_submission_end = end;
+      if (end > last_submission_end) {
+        last_submission_end = end;
+      }
       submitted_time += end - submit;
-      failure_stage = failure;
+      if (failure != nullptr) {
+        failure_stage = failure;
+      } else if (failure_stage != nullptr &&
+                 std::string_view(failure_stage) == "prepare") {
+        failure_stage = nullptr;
+      }
       if (!failure) {
         for (const auto& entry : entries) {
           completed_bytes += entry.length;
@@ -265,11 +296,39 @@ class MooncakeTransferEngine {
       MoveOpcode move_opcode,
       MoveObservation* observation = nullptr);
 
+  struct PendingRegionBatch {
+    std::string remote_addr;
+    BatchID batch_id = mooncake::INVALID_BATCH_ID;
+    std::vector<TransferRequest> entries;
+    std::vector<uint8_t> completed_tasks;
+    uint64_t total_bytes = 0;
+    MoveObservation::Clock::time_point submission_started{};
+    MoveObservation* observation = nullptr;
+    MoveOpcode move_opcode = MoveOpcode::WRITE;
+  };
+
   virtual bool move_memory_regions(const std::string& remote_addr,
                                    const std::vector<ByteRegion>& regions,
                                    MoveOpcode move_opcode,
                                    bool* unsafe = nullptr,
                                    MoveObservation* observation = nullptr);
+
+  virtual bool supports_pipelined_region_move() const;
+
+  bool submit_memory_regions_async(
+      const std::string& remote_addr,
+      const std::vector<ByteRegion>& regions,
+      MoveOpcode move_opcode,
+      std::vector<PendingRegionBatch>* submitted_batches,
+      bool* unsafe = nullptr,
+      MoveObservation* observation = nullptr);
+
+  bool retire_pending_batch(PendingRegionBatch& batch,
+                            bool* unsafe = nullptr);
+
+  bool try_retire_pending_batch(PendingRegionBatch& batch,
+                                bool* succeeded,
+                                bool* unsafe = nullptr);
 
   bool link_sessions(const std::vector<uint64_t>& cluster_ids,
                      const std::vector<std::string>& remote_addrs,
@@ -280,6 +339,13 @@ class MooncakeTransferEngine {
   bool has_outgoing_plan(const std::string& remote_addr,
                          CacheNamespace cache_namespace) const;
   virtual bool has_reshard_plan(const std::string& remote_addr) const;
+  virtual bool is_plan_only_peer(const std::string& remote_addr) const;
+  virtual std::optional<int64_t> max_outgoing_layer(
+      const std::string& remote_addr,
+      CacheNamespace cache_namespace) const;
+  virtual bool has_outgoing_layer(const std::string& remote_addr,
+                                  CacheNamespace cache_namespace,
+                                  int64_t layer_id) const;
 
   Status bind_outgoing_regions(const std::string& remote_addr,
                                const std::vector<KVTransferMapping>& mappings,

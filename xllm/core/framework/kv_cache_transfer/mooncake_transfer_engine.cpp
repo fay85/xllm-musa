@@ -24,6 +24,8 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 #include <thread>
+#include <tuple>
+#include <typeinfo>
 #include <unordered_set>
 #include <utility>
 
@@ -70,6 +72,51 @@ std::vector<const mooncake::TransferMetadata::BufferDesc*> kv_memory_buffers(
 }  // namespace
 
 namespace mooncake_transfer_internal {
+
+std::vector<ByteRegion> coalesce_contiguous_byte_regions(
+    const std::vector<ByteRegion>& regions) {
+  if (regions.size() <= 1) {
+    return regions;
+  }
+  std::vector<ByteRegion> sorted = regions;
+  std::sort(sorted.begin(),
+            sorted.end(),
+            [](const ByteRegion& lhs, const ByteRegion& rhs) {
+              return std::tie(lhs.local_buffer_id,
+                              lhs.remote_buffer_id,
+                              lhs.local_offset,
+                              lhs.remote_offset,
+                              lhs.length) <
+                     std::tie(rhs.local_buffer_id,
+                              rhs.remote_buffer_id,
+                              rhs.local_offset,
+                              rhs.remote_offset,
+                              rhs.length);
+            });
+  std::vector<ByteRegion> merged;
+  merged.reserve(sorted.size());
+  for (const ByteRegion& cur : sorted) {
+    if (!merged.empty() && cur.length > 0) {
+      ByteRegion& prev = merged.back();
+      const bool no_overflow =
+          prev.length > 0 &&
+          prev.local_offset <=
+              std::numeric_limits<uint64_t>::max() - prev.length &&
+          prev.remote_offset <=
+              std::numeric_limits<uint64_t>::max() - prev.length &&
+          prev.length <= std::numeric_limits<uint64_t>::max() - cur.length;
+      if (no_overflow && prev.local_buffer_id == cur.local_buffer_id &&
+          prev.remote_buffer_id == cur.remote_buffer_id &&
+          prev.local_offset + prev.length == cur.local_offset &&
+          prev.remote_offset + prev.length == cur.remote_offset) {
+        prev.length += cur.length;
+        continue;
+      }
+    }
+    merged.emplace_back(cur);
+  }
+  return merged;
+}
 
 Status build_kv_transfer_requests(
     const std::vector<mooncake::TransferMetadata::BufferDesc>& local_registered,
@@ -146,12 +193,43 @@ Status build_kv_transfer_requests(
 
 namespace {
 
+size_t cache_namespace_index(CacheNamespace cache_namespace) {
+  return cache_namespace == CacheNamespace::SPEC_DRAFT ? 1u : 0u;
+}
+
+template <typename IndexedPlanT>
+std::shared_ptr<const IndexedPlanT> build_indexed_reshard_plan(
+    ReshardPlanTemplate&& plan) {
+  auto indexed = std::make_shared<IndexedPlanT>();
+  for (const StridedRegionTemplate& region : plan.regions) {
+    const size_t ns_idx = cache_namespace_index(region.cache_namespace);
+    indexed->has_namespace[ns_idx] = true;
+    indexed->max_layer_id[ns_idx] =
+        std::max(indexed->max_layer_id[ns_idx], region.layer_id);
+    auto& layer_plan = indexed->layer_plans[ns_idx][region.layer_id];
+    if (layer_plan.regions.empty()) {
+      layer_plan.source_incarnation = plan.source_incarnation;
+      layer_plan.source_layout_generation = plan.source_layout_generation;
+      layer_plan.destination_incarnation = plan.destination_incarnation;
+      layer_plan.destination_layout_generation =
+          plan.destination_layout_generation;
+      layer_plan.source_coordinates = plan.source_coordinates;
+      layer_plan.destination_coordinates = plan.destination_coordinates;
+      layer_plan.destination_addr = plan.destination_addr;
+    }
+    layer_plan.regions.emplace_back(region);
+  }
+  indexed->full_plan = std::move(plan);
+  return indexed;
+}
+
+template <typename IndexedPlanT>
 Status check_active_plan_requirement(
-    const std::optional<ReshardPlanTemplate>& plan,
+    const std::shared_ptr<const IndexedPlanT>& plan,
     CachePeerMode mode,
     bool require_outgoing_plan) {
   if (mode == CachePeerMode::ACTIVE && require_outgoing_plan &&
-      (!plan.has_value() || plan->regions.empty())) {
+      (!plan || plan->full_plan.regions.empty())) {
     return Status(StatusCode::INVALID_ARGUMENT,
                   "active cache peer requires a non-empty plan");
   }
@@ -230,43 +308,52 @@ constexpr std::chrono::seconds kBatchRetirementDeadline{30};
 // Poll status before releasing the handle: with the paired SDK, freeBatchID
 // on a busy batch transfers cleanup ownership and closes I/O admission. It is
 // no longer a non-destructive way to check whether the batch is still busy.
-constexpr std::chrono::microseconds kBatchRetirementPollMin{100};
-constexpr std::chrono::microseconds kBatchRetirementPollMax{10000};
+// Yield briefly for sub-50us RDMA writes before sleeping with a tight cap so
+// per-layer and critical-path draft transfers avoid multi-hundred-us poll lag.
+constexpr int32_t kBatchRetirementSpinYields = 8;
+constexpr std::chrono::microseconds kBatchRetirementPollMin{20};
+constexpr std::chrono::microseconds kBatchRetirementPollMax{200};
 
-BatchRetirement wait_batch_and_free(TransferEngine* engine,
-                                    BatchID batch_id,
-                                    size_t task_count) {
-  const auto started_at = std::chrono::steady_clock::now();
-  std::chrono::microseconds poll_interval = kBatchRetirementPollMin;
+struct BatchPollState {
+  bool pending = false;
   bool failed = false;
   bool unsafe = false;
-  bool deadline_exceeded = false;
-  while (true) {
-    bool pending = false;
-    for (size_t task_id = 0; task_id < task_count; ++task_id) {
-      TransferStatus status{};
-      const auto queried = engine->getTransferStatus(batch_id, task_id, status);
-      if (!queried.ok() || status.s == TransferStatusEnum::TIMEOUT ||
-          status.s == TransferStatusEnum::INVALID ||
-          status.s == TransferStatusEnum::CANCELED) {
-        unsafe = true;
-      } else if (status.s == TransferStatusEnum::FAILED) {
-        failed = true;
-      } else if (status.s != TransferStatusEnum::COMPLETED) {
-        pending = true;
-      }
-    }
-    if (unsafe || !pending) break;
-    deadline_exceeded = std::chrono::steady_clock::now() - started_at >=
-                        kBatchRetirementDeadline;
-    if (failed || deadline_exceeded) {
-      unsafe = true;
-      break;
-    }
-    std::this_thread::sleep_for(poll_interval);
-    poll_interval = std::min(poll_interval * 2, kBatchRetirementPollMax);
-  }
+};
 
+BatchPollState poll_batch_status_once(TransferEngine* engine,
+                                      BatchID batch_id,
+                                      size_t task_count,
+                                      std::vector<uint8_t>* completed_tasks) {
+  BatchPollState state;
+  if (completed_tasks->size() < task_count) {
+    completed_tasks->assign(task_count, 0);
+  }
+  for (size_t task_id = 0; task_id < task_count; ++task_id) {
+    if ((*completed_tasks)[task_id]) {
+      continue;
+    }
+    TransferStatus status{};
+    const auto queried = engine->getTransferStatus(batch_id, task_id, status);
+    if (!queried.ok() || status.s == TransferStatusEnum::TIMEOUT ||
+        status.s == TransferStatusEnum::INVALID ||
+        status.s == TransferStatusEnum::CANCELED) {
+      state.unsafe = true;
+    } else if (status.s == TransferStatusEnum::FAILED) {
+      state.failed = true;
+    } else if (status.s == TransferStatusEnum::COMPLETED) {
+      (*completed_tasks)[task_id] = 1;
+    } else {
+      state.pending = true;
+    }
+  }
+  return state;
+}
+
+BatchRetirement finish_batch_retirement(TransferEngine* engine,
+                                        BatchID batch_id,
+                                        bool failed,
+                                        bool unsafe,
+                                        bool deadline_exceeded) {
   const auto freed = engine->freeBatchID(batch_id);
   if (!freed.ok() && !freed.IsBatchCleanupDeferred()) {
     LOG(ERROR) << "Mooncake batch cleanup failed, batch=" << batch_id
@@ -293,6 +380,45 @@ BatchRetirement wait_batch_and_free(TransferEngine* engine,
                       : BatchRetirement::UNSAFE;
   }
   return BatchRetirement::RETIRED;
+}
+
+BatchRetirement wait_batch_and_free(
+    TransferEngine* engine,
+    BatchID batch_id,
+    size_t task_count,
+    std::chrono::steady_clock::time_point started_at =
+        std::chrono::steady_clock::now(),
+    std::vector<uint8_t>* completed_tasks_ptr = nullptr) {
+  std::vector<uint8_t> local_completed;
+  std::vector<uint8_t>* completed_tasks =
+      completed_tasks_ptr != nullptr ? completed_tasks_ptr : &local_completed;
+  std::chrono::microseconds poll_interval = kBatchRetirementPollMin;
+  int32_t spin_iters = 0;
+  bool failed = false;
+  bool unsafe = false;
+  bool deadline_exceeded = false;
+  while (true) {
+    const BatchPollState poll =
+        poll_batch_status_once(engine, batch_id, task_count, completed_tasks);
+    failed = failed || poll.failed;
+    unsafe = unsafe || poll.unsafe;
+    if (unsafe || !poll.pending) break;
+    deadline_exceeded = std::chrono::steady_clock::now() - started_at >=
+                        kBatchRetirementDeadline;
+    if (failed || deadline_exceeded) {
+      unsafe = true;
+      break;
+    }
+    if (spin_iters < kBatchRetirementSpinYields) {
+      ++spin_iters;
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(poll_interval);
+      poll_interval = std::min(poll_interval * 2, kBatchRetirementPollMax);
+    }
+  }
+  return finish_batch_retirement(
+      engine, batch_id, failed, unsafe, deadline_exceeded);
 }
 
 }  // namespace
@@ -669,7 +795,7 @@ Status MooncakeTransferEngineCore::set_cache_peer(
                   "local cache layout is not registered");
   }
 
-  std::optional<ReshardPlanTemplate> plan;
+  std::shared_ptr<const IndexedReshardPlan> plan;
   if (mode == CachePeerMode::ACTIVE) {
     ReshardPlanTemplate active_plan;
     if (links_cp_peer_as_receiver(local_manifest->coordinates,
@@ -702,7 +828,8 @@ Status MooncakeTransferEngineCore::set_cache_peer(
         return plan_status;
       }
     }
-    plan = std::move(active_plan);
+    plan = build_indexed_reshard_plan<IndexedReshardPlan>(
+        std::move(active_plan));
   }
   const Status requirement_status =
       check_active_plan_requirement(plan, mode, require_outgoing_plan);
@@ -765,14 +892,11 @@ bool MooncakeTransferEngineCore::has_outgoing_plan(
     CacheNamespace cache_namespace) const {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto link_it = cache_peer_links_.find(remote_addr);
-  if (link_it == cache_peer_links_.end() || !link_it->second.plan.has_value()) {
+  if (link_it == cache_peer_links_.end() || !link_it->second.plan) {
     return false;
   }
-  return std::any_of(link_it->second.plan->regions.begin(),
-                     link_it->second.plan->regions.end(),
-                     [cache_namespace](const StridedRegionTemplate& region) {
-                       return region.cache_namespace == cache_namespace;
-                     });
+  return link_it->second.plan->has_namespace[cache_namespace_index(
+      cache_namespace)];
 }
 
 bool MooncakeTransferEngineCore::has_reshard_plan(
@@ -781,13 +905,59 @@ bool MooncakeTransferEngineCore::has_reshard_plan(
   return cache_peer_links_.find(remote_addr) != cache_peer_links_.end();
 }
 
+bool MooncakeTransferEngineCore::is_plan_only_peer(
+    const std::string& remote_addr) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto link_it = cache_peer_links_.find(remote_addr);
+  return link_it != cache_peer_links_.end() &&
+         link_it->second.mode == CachePeerMode::PLAN_ONLY;
+}
+
+std::optional<int64_t> MooncakeTransferEngineCore::max_outgoing_layer(
+    const std::string& remote_addr,
+    CacheNamespace cache_namespace) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto link_it = cache_peer_links_.find(remote_addr);
+  if (link_it == cache_peer_links_.end()) {
+    return std::nullopt;
+  }
+  if (link_it->second.mode == CachePeerMode::PLAN_ONLY ||
+      !link_it->second.plan) {
+    return int64_t{-1};
+  }
+  return link_it->second.plan->max_layer_id[cache_namespace_index(
+      cache_namespace)];
+}
+
+bool MooncakeTransferEngineCore::has_outgoing_layer(
+    const std::string& remote_addr,
+    CacheNamespace cache_namespace,
+    int64_t layer_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto link_it = cache_peer_links_.find(remote_addr);
+  if (link_it == cache_peer_links_.end()) {
+    // Preserve unnegotiated-peer error reporting in bind_outgoing_regions().
+    return true;
+  }
+  if (link_it->second.mode == CachePeerMode::PLAN_ONLY ||
+      !link_it->second.plan) {
+    return false;
+  }
+  const auto& layer_map =
+      link_it->second.plan->layer_plans[cache_namespace_index(cache_namespace)];
+  if (layer_id < 0) {
+    return !layer_map.empty();
+  }
+  return layer_map.find(layer_id) != layer_map.end();
+}
+
 Status MooncakeTransferEngineCore::bind_outgoing_regions(
     const std::string& remote_addr,
     const std::vector<KVTransferMapping>& mappings,
     CacheNamespace cache_namespace,
     int64_t layer_id,
     std::vector<ByteRegion>* regions) const {
-  std::optional<ReshardPlanTemplate> plan;
+  std::shared_ptr<const IndexedReshardPlan> plan;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto link_it = cache_peer_links_.find(remote_addr);
@@ -796,17 +966,32 @@ Status MooncakeTransferEngineCore::bind_outgoing_regions(
                     "cache peer not negotiated: " + remote_addr);
     }
     if (link_it->second.mode == CachePeerMode::PLAN_ONLY) {
-      regions->clear();
+      if (regions != nullptr) {
+        regions->clear();
+      }
       return Status();
     }
     plan = link_it->second.plan;
   }
-  if (!plan.has_value()) {
+  if (!plan) {
     return Status(StatusCode::UNAVAILABLE,
                   "active cache peer has no reshard plan");
   }
   RequestRegionBinder binder;
-  return binder.bind(*plan, mappings, cache_namespace, layer_id, regions);
+  if (layer_id >= 0) {
+    const auto& layer_map =
+        plan->layer_plans[cache_namespace_index(cache_namespace)];
+    const auto layer_it = layer_map.find(layer_id);
+    if (layer_it == layer_map.end()) {
+      static const ReshardPlanTemplate kEmptyPlan;
+      return binder.bind(
+          kEmptyPlan, mappings, cache_namespace, layer_id, regions);
+    }
+    return binder.bind(
+        layer_it->second, mappings, cache_namespace, layer_id, regions);
+  }
+  return binder.bind(
+      plan->full_plan, mappings, cache_namespace, layer_id, regions);
 }
 
 Status MooncakeTransferEngineCore::bind_outgoing_regions_explicit(
@@ -815,7 +1000,7 @@ Status MooncakeTransferEngineCore::bind_outgoing_regions_explicit(
     CacheNamespace cache_namespace,
     int64_t layer_id,
     std::vector<ByteRegion>* regions) const {
-  std::optional<ReshardPlanTemplate> plan;
+  std::shared_ptr<const IndexedReshardPlan> plan;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto link_it = cache_peer_links_.find(remote_addr);
@@ -824,18 +1009,32 @@ Status MooncakeTransferEngineCore::bind_outgoing_regions_explicit(
                     "cache peer not negotiated: " + remote_addr);
     }
     if (link_it->second.mode == CachePeerMode::PLAN_ONLY) {
-      regions->clear();
+      if (regions != nullptr) {
+        regions->clear();
+      }
       return Status();
     }
     plan = link_it->second.plan;
   }
-  if (!plan.has_value()) {
+  if (!plan) {
     return Status(StatusCode::UNAVAILABLE,
                   "active cache peer has no reshard plan");
   }
   RequestRegionBinder binder;
+  if (layer_id >= 0) {
+    const auto& layer_map =
+        plan->layer_plans[cache_namespace_index(cache_namespace)];
+    const auto layer_it = layer_map.find(layer_id);
+    if (layer_it == layer_map.end()) {
+      static const ReshardPlanTemplate kEmptyPlan;
+      return binder.bind_explicit(
+          kEmptyPlan, mappings, cache_namespace, layer_id, regions);
+    }
+    return binder.bind_explicit(
+        layer_it->second, mappings, cache_namespace, layer_id, regions);
+  }
   return binder.bind_explicit(
-      *plan, mappings, cache_namespace, layer_id, regions);
+      plan->full_plan, mappings, cache_namespace, layer_id, regions);
 }
 
 proto::MooncakeTransferEngineService_Stub*
@@ -1261,6 +1460,28 @@ bool MooncakeTransferEngine::has_reshard_plan(
   return core_.has_reshard_plan(remote_addr);
 }
 
+bool MooncakeTransferEngine::is_plan_only_peer(
+    const std::string& remote_addr) const {
+  return core_.is_plan_only_peer(remote_addr);
+}
+
+std::optional<int64_t> MooncakeTransferEngine::max_outgoing_layer(
+    const std::string& remote_addr,
+    CacheNamespace cache_namespace) const {
+  return core_.max_outgoing_layer(remote_addr, cache_namespace);
+}
+
+bool MooncakeTransferEngine::has_outgoing_layer(const std::string& remote_addr,
+                                                CacheNamespace cache_namespace,
+                                                int64_t layer_id) const {
+  return core_.has_outgoing_layer(remote_addr, cache_namespace, layer_id);
+}
+
+bool MooncakeTransferEngine::supports_pipelined_region_move() const {
+  // Keep mock/recording subclasses routing through virtual move_memory_regions.
+  return typeid(*this) == typeid(MooncakeTransferEngine);
+}
+
 Status MooncakeTransferEngine::bind_outgoing_regions(
     const std::string& remote_addr,
     const std::vector<KVTransferMapping>& mappings,
@@ -1470,6 +1691,8 @@ bool MooncakeTransferEngine::move_memory_regions(
     opcode = TransferRequest::WRITE;
   }
 
+  const std::vector<ByteRegion> coalesced =
+      mooncake_transfer_internal::coalesce_contiguous_byte_regions(regions);
   std::vector<TransferRequest> entries;
   mooncake_detail::ByteRegionBatches batches(local_segment_desc->protocol ==
                                              "ascend");
@@ -1477,7 +1700,7 @@ bool MooncakeTransferEngine::move_memory_regions(
   const Status status = mooncake_transfer_internal::build_kv_transfer_requests(
       local_segment_desc->buffers,
       remote_segment_desc->buffers,
-      regions,
+      coalesced,
       opcode,
       remote_handle,
       &entries,
@@ -1582,6 +1805,284 @@ bool MooncakeTransferEngine::move_memory_regions(
     COUNTER_ADD(mooncake_transfer_bytes_total_write, total_bytes);
     HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_write,
                       latency_microseconds);
+  }
+  return true;
+}
+
+bool MooncakeTransferEngine::submit_memory_regions_async(
+    const std::string& remote_addr,
+    const std::vector<ByteRegion>& regions,
+    MoveOpcode move_opcode,
+    std::vector<PendingRegionBatch>* submitted_batches,
+    bool* unsafe,
+    MoveObservation* observation) {
+  if (observation) {
+    observation->failure_stage = "prepare";
+  }
+  if (unsafe != nullptr) {
+    *unsafe = false;
+  }
+  if (submitted_batches == nullptr) {
+    LOG(ERROR) << "submitted_batches output must not be null";
+    return false;
+  }
+  submitted_batches->clear();
+  if (regions.empty()) {
+    return true;
+  }
+
+  SegmentHandle remote_handle = core_.get_handle(remote_addr);
+  if (remote_handle == static_cast<SegmentHandle>(-1)) {
+    LOG(ERROR) << "remote addr does not exist: " << remote_addr;
+    return false;
+  }
+
+  TransferEngine* engine = core_.engine();
+  if (engine == nullptr) {
+    LOG(ERROR) << "Cannot transfer memory without a Mooncake engine.";
+    return false;
+  }
+  std::shared_ptr<TransferMetadata::SegmentDesc> remote_segment_desc =
+      engine->getMetadata()->getSegmentDescByID(remote_handle);
+  if (!remote_segment_desc) {
+    LOG(ERROR) << "remote_segment_desc is null";
+    return false;
+  }
+  std::shared_ptr<TransferMetadata::SegmentDesc> local_segment_desc =
+      engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+  if (!local_segment_desc) {
+    LOG(ERROR) << "local_segment_desc is null";
+    return false;
+  }
+
+  const TransferRequest::OpCode opcode = (move_opcode == MoveOpcode::WRITE)
+                                             ? TransferRequest::WRITE
+                                             : TransferRequest::READ;
+  const std::vector<ByteRegion> coalesced =
+      mooncake_transfer_internal::coalesce_contiguous_byte_regions(regions);
+  std::vector<TransferRequest> entries;
+  mooncake_detail::ByteRegionBatches batches(local_segment_desc->protocol ==
+                                             "ascend");
+  uint64_t total_bytes = 0;
+  const Status status = mooncake_transfer_internal::build_kv_transfer_requests(
+      local_segment_desc->buffers,
+      remote_segment_desc->buffers,
+      coalesced,
+      opcode,
+      remote_handle,
+      &entries,
+      &total_bytes,
+      batches);
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
+    return false;
+  }
+
+  while (const auto batch = batches.next()) {
+    const auto [begin, end] = *batch;
+    std::vector<TransferRequest> batch_entries(entries.begin() + begin,
+                                               entries.begin() + end);
+    const size_t task_count = batch_entries.size();
+    uint64_t batch_bytes = 0;
+    for (const auto& entry : batch_entries) {
+      batch_bytes += entry.length;
+    }
+    const BatchID batch_id = engine->allocateBatchID(task_count);
+    if (batch_id == mooncake::INVALID_BATCH_ID ||
+        batch_id == static_cast<BatchID>(ERR_MEMORY)) {
+      LOG(ERROR) << "Cannot allocate Mooncake byte-region batch";
+      COUNTER_INC(mooncake_transfer_failed_total);
+      return false;
+    }
+    const auto submission_started = MoveObservation::Clock::now();
+    bool submitted = false;
+    try {
+      const auto submit_status =
+          engine->submitTransfer(batch_id, batch_entries);
+      submitted = submit_status.ok();
+      if (!submitted) {
+        LOG(ERROR) << "submit byte regions failed, batch=" << batch_id
+                   << ", regions=[" << begin << "," << end << ")"
+                   << ", status=" << submit_status.ToString();
+      }
+    } catch (const std::exception& error) {
+      LOG(ERROR) << "submit byte regions threw, batch=" << batch_id
+                 << ", regions=[" << begin << "," << end << ")"
+                 << ", error=" << error.what();
+    } catch (...) {
+      LOG(ERROR) << "submit byte regions threw an unknown exception, batch="
+                 << batch_id << ", regions=[" << begin << "," << end << ")";
+    }
+    if (!submitted) {
+      if (observation) {
+        observation->finish_batch(submission_started,
+                                  MoveObservation::Clock::now(),
+                                  batch_entries,
+                                  "submit");
+      }
+      const mooncake::Status free_status = engine->freeBatchID(batch_id);
+      if (!free_status.ok()) {
+        LOG(ERROR) << "submit-failed batch cleanup deferred, batch=" << batch_id
+                   << ", status=" << free_status.ToString();
+      }
+      if (unsafe != nullptr) {
+        *unsafe = true;
+      }
+      COUNTER_INC(mooncake_transfer_failed_total);
+      return false;
+    }
+    PendingRegionBatch pending;
+    pending.remote_addr = remote_addr;
+    pending.batch_id = batch_id;
+    pending.entries = std::move(batch_entries);
+    pending.completed_tasks.assign(task_count, 0);
+    pending.total_bytes = batch_bytes;
+    pending.submission_started = submission_started;
+    pending.observation = observation;
+    pending.move_opcode = move_opcode;
+    submitted_batches->emplace_back(std::move(pending));
+  }
+  return true;
+}
+
+bool MooncakeTransferEngine::retire_pending_batch(PendingRegionBatch& batch,
+                                                  bool* unsafe) {
+  if (unsafe != nullptr) {
+    *unsafe = false;
+  }
+  if (batch.batch_id == mooncake::INVALID_BATCH_ID) {
+    return true;
+  }
+  TransferEngine* engine = core_.engine();
+  if (engine == nullptr) {
+    LOG(ERROR) << "Cannot retire Mooncake batch without a TransferEngine.";
+    if (unsafe != nullptr) {
+      *unsafe = true;
+    }
+    batch.batch_id = mooncake::INVALID_BATCH_ID;
+    return false;
+  }
+  const BatchID batch_id = batch.batch_id;
+  batch.batch_id = mooncake::INVALID_BATCH_ID;
+  const size_t task_count = batch.entries.size();
+  const BatchRetirement retirement = wait_batch_and_free(
+      engine, batch_id, task_count, batch.submission_started,
+      &batch.completed_tasks);
+  const auto retired_at = MoveObservation::Clock::now();
+  if (batch.observation != nullptr) {
+    batch.observation->finish_batch(
+        batch.submission_started,
+        retired_at,
+        batch.entries,
+        retirement == BatchRetirement::RETIRED ? nullptr : "completion");
+  }
+  const int64_t latency_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          retired_at - batch.submission_started)
+          .count();
+  if (retirement != BatchRetirement::RETIRED) {
+    if (unsafe != nullptr && retirement == BatchRetirement::UNSAFE) {
+      *unsafe = true;
+    }
+    LOG(ERROR) << "PREFILL_DIAG event=pd_transfer_batch_failed"
+               << ", operation="
+               << (batch.move_opcode == MoveOpcode::READ ? "read" : "write")
+               << ", tasks=" << task_count << ", elapsed_us=" << latency_us
+               << ", batch=" << batch_id << ", retired="
+               << (retirement == BatchRetirement::FAILED_RETIRED);
+    COUNTER_INC(mooncake_transfer_failed_total);
+    return false;
+  }
+  if (batch.move_opcode == MoveOpcode::READ) {
+    COUNTER_INC(mooncake_transfer_completed_total_read);
+    COUNTER_ADD(mooncake_transfer_bytes_total_read, batch.total_bytes);
+    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_read, latency_us);
+  } else {
+    COUNTER_INC(mooncake_transfer_completed_total_write);
+    COUNTER_ADD(mooncake_transfer_bytes_total_write, batch.total_bytes);
+    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_write, latency_us);
+  }
+  return true;
+}
+
+bool MooncakeTransferEngine::try_retire_pending_batch(PendingRegionBatch& batch,
+                                                      bool* succeeded,
+                                                      bool* unsafe) {
+  if (succeeded != nullptr) {
+    *succeeded = true;
+  }
+  if (unsafe != nullptr) {
+    *unsafe = false;
+  }
+  if (batch.batch_id == mooncake::INVALID_BATCH_ID) {
+    return true;
+  }
+  TransferEngine* engine = core_.engine();
+  if (engine == nullptr) {
+    if (succeeded != nullptr) {
+      *succeeded = false;
+    }
+    if (unsafe != nullptr) {
+      *unsafe = true;
+    }
+    batch.batch_id = mooncake::INVALID_BATCH_ID;
+    return true;
+  }
+  const size_t task_count = batch.entries.size();
+  const BatchPollState poll = poll_batch_status_once(
+      engine, batch.batch_id, task_count, &batch.completed_tasks);
+  bool failed = poll.failed;
+  bool is_unsafe = poll.unsafe;
+  bool deadline_exceeded = false;
+  if (!is_unsafe && poll.pending) {
+    deadline_exceeded =
+        MoveObservation::Clock::now() - batch.submission_started >=
+        kBatchRetirementDeadline;
+    if (!failed && !deadline_exceeded) {
+      return false;
+    }
+    is_unsafe = true;
+  }
+  const BatchID batch_id = batch.batch_id;
+  batch.batch_id = mooncake::INVALID_BATCH_ID;
+  const BatchRetirement retirement = finish_batch_retirement(
+      engine, batch_id, failed, is_unsafe, deadline_exceeded);
+  const auto retired_at = MoveObservation::Clock::now();
+  if (batch.observation != nullptr) {
+    batch.observation->finish_batch(
+        batch.submission_started,
+        retired_at,
+        batch.entries,
+        retirement == BatchRetirement::RETIRED ? nullptr : "completion");
+  }
+  const int64_t latency_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          retired_at - batch.submission_started)
+          .count();
+  if (retirement != BatchRetirement::RETIRED) {
+    if (succeeded != nullptr) {
+      *succeeded = false;
+    }
+    if (unsafe != nullptr && retirement == BatchRetirement::UNSAFE) {
+      *unsafe = true;
+    }
+    LOG(ERROR) << "PREFILL_DIAG event=pd_transfer_batch_failed"
+               << ", operation="
+               << (batch.move_opcode == MoveOpcode::READ ? "read" : "write")
+               << ", tasks=" << task_count << ", elapsed_us=" << latency_us
+               << ", batch=" << batch_id << ", retired="
+               << (retirement == BatchRetirement::FAILED_RETIRED);
+    COUNTER_INC(mooncake_transfer_failed_total);
+    return true;
+  }
+  if (batch.move_opcode == MoveOpcode::READ) {
+    COUNTER_INC(mooncake_transfer_completed_total_read);
+    COUNTER_ADD(mooncake_transfer_bytes_total_read, batch.total_bytes);
+    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_read, latency_us);
+  } else {
+    COUNTER_INC(mooncake_transfer_completed_total_write);
+    COUNTER_ADD(mooncake_transfer_bytes_total_write, batch.total_bytes);
+    HISTOGRAM_OBSERVE(mooncake_transfer_latency_microseconds_write, latency_us);
   }
   return true;
 }

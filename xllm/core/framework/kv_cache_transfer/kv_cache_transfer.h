@@ -18,6 +18,7 @@ limitations under the License.
 #include <folly/futures/Future.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <string>
@@ -293,6 +294,10 @@ class KVCacheTransfer {
 #endif
 
  protected:
+  bool has_push_completion_callback() const {
+    return static_cast<bool>(push_completion_callback_);
+  }
+
   void notify_push_completion(
       std::optional<int64_t> layer,
       bool safe_to_reuse,
@@ -344,8 +349,20 @@ class KVCacheTransfer {
   PushCompletionCallback push_completion_callback_;
 
  protected:
-  // working thread
-  ThreadPool threadpool_{/*num_threads=*/1,
+  static size_t kv_transfer_thread_count() {
+    const char* env_val = std::getenv("XLLM_KV_TRANSFER_THREADS");
+    if (env_val != nullptr && env_val[0] != '\0') {
+      const long parsed = std::strtol(env_val, nullptr, 10);
+      if (parsed >= 1 && parsed <= 16) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+    return 2;
+  }
+
+  // working threads (default 2 so target and spec-draft pushes or concurrent
+  // PULL requests do not serialize behind a single thread).
+  ThreadPool threadpool_{kv_transfer_thread_count(),
                          /*cpu_binding=*/false,
                          /*pool_name=*/"KVCacheTransfer.async"};
 };

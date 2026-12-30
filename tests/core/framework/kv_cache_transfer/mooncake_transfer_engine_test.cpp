@@ -101,6 +101,50 @@ TEST(MooncakeByteRegionBatchesTest, CoversMixedPlacementsWithoutGaps) {
   EXPECT_FALSE(batches.next().has_value());
 }
 
+TEST(MooncakeByteRegionBatchesTest,
+     CoalescesContiguousByteRegionsAcrossAdjacentBlocks) {
+  const std::vector<ByteRegion> input{
+      // Unsorted contiguous run on buffer (3, 7)
+      ByteRegion{3, 2048, 7, 12048, 1024},
+      ByteRegion{3, 0, 7, 10000, 1024},
+      ByteRegion{3, 1024, 7, 11024, 1024},
+      // Non-adjacent gap in remote offset (must not merge)
+      ByteRegion{3, 3072, 7, 14000, 1024},
+      // Different buffer pair with contiguous run
+      ByteRegion{4, 512, 8, 256, 512},
+      ByteRegion{4, 1024, 8, 768, 512},
+      // Zero-length entry stays separate so validation catches it
+      ByteRegion{4, 1536, 8, 1280, 0},
+  };
+
+  const std::vector<ByteRegion> merged =
+      mooncake_transfer_internal::coalesce_contiguous_byte_regions(input);
+  ASSERT_EQ(merged.size(), 4u);
+  EXPECT_EQ(merged[0].local_buffer_id, 3u);
+  EXPECT_EQ(merged[0].remote_buffer_id, 7u);
+  EXPECT_EQ(merged[0].local_offset, 0u);
+  EXPECT_EQ(merged[0].remote_offset, 10000u);
+  EXPECT_EQ(merged[0].length, 3072u);
+
+  EXPECT_EQ(merged[1].local_buffer_id, 3u);
+  EXPECT_EQ(merged[1].remote_buffer_id, 7u);
+  EXPECT_EQ(merged[1].local_offset, 3072u);
+  EXPECT_EQ(merged[1].remote_offset, 14000u);
+  EXPECT_EQ(merged[1].length, 1024u);
+
+  EXPECT_EQ(merged[2].local_buffer_id, 4u);
+  EXPECT_EQ(merged[2].remote_buffer_id, 8u);
+  EXPECT_EQ(merged[2].local_offset, 512u);
+  EXPECT_EQ(merged[2].remote_offset, 256u);
+  EXPECT_EQ(merged[2].length, 1024u);
+
+  EXPECT_EQ(merged[3].local_buffer_id, 4u);
+  EXPECT_EQ(merged[3].remote_buffer_id, 8u);
+  EXPECT_EQ(merged[3].local_offset, 1536u);
+  EXPECT_EQ(merged[3].remote_offset, 1280u);
+  EXPECT_EQ(merged[3].length, 0u);
+}
+
 // The transfer engine core is a process-wide singleton and owns the BRPC
 // server plus Mooncake's transport threads. Shut it down while the test runtime
 // is still alive instead of relying on static destruction after NPU teardown.
@@ -1403,6 +1447,38 @@ TEST(MooncakeTransferEngineServiceTest, PlanOnlyBindsAsSuccessfulNoOp) {
   request.set_mode(proto::CACHE_PEER_MODE_ABSENT);
   service.SetCachePeer(&cntl, &request, &response, nullptr);
   EXPECT_TRUE(response.ok());
+}
+
+TEST(MooncakeTransferEngineServiceTest, PlanOnlyAndUnnegotiatedPeerQueries) {
+  MooncakeTransferEngineCore& core = MooncakeTransferEngineCore::get_instance();
+  const WorkerCacheLayoutManifest local =
+      make_peer_manifest("source", "query-source", 1);
+  ASSERT_TRUE(core.set_local_cache_layout(local).ok());
+  const WorkerCacheLayoutManifest destination =
+      make_peer_manifest("plan-only-peer", "query-destination", 1);
+
+  MooncakeTransferEngine transfer(/*listen_port=*/0,
+                                  torch::Device(torch::kCPU));
+  EXPECT_TRUE(transfer.supports_pipelined_region_move());
+  // Unnegotiated peers must NOT report PLAN_ONLY or empty max layer so
+  // push_kv_blocks preserves error propagation.
+  EXPECT_FALSE(transfer.is_plan_only_peer("unnegotiated"));
+  EXPECT_FALSE(
+      transfer.max_outgoing_layer("unnegotiated", CacheNamespace::MAIN)
+          .has_value());
+  EXPECT_TRUE(
+      transfer.has_outgoing_layer("unnegotiated", CacheNamespace::MAIN, 0));
+
+  ASSERT_TRUE(core.set_cache_peer(destination, CachePeerMode::PLAN_ONLY).ok());
+  EXPECT_TRUE(transfer.is_plan_only_peer(destination.addr));
+  const auto max_layer =
+      transfer.max_outgoing_layer(destination.addr, CacheNamespace::MAIN);
+  ASSERT_TRUE(max_layer.has_value());
+  EXPECT_EQ(*max_layer, -1);
+  EXPECT_FALSE(
+      transfer.has_outgoing_layer(destination.addr, CacheNamespace::MAIN, 0));
+
+  EXPECT_TRUE(core.set_cache_peer(destination, CachePeerMode::ABSENT).ok());
 }
 
 TEST(MooncakeTransferEngineServiceTest, CachePeerTransitionsAreIdempotent) {
