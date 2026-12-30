@@ -104,15 +104,21 @@ torch::Tensor deepseek_v41_indexer_score(
              to_ffi_tensor(logits_storage),
              true);
     }
+    if (committed == keys.size(0)) {
+      LOG_FIRST_N(INFO, 4) << "V41_PREFILL_MATE_FP8_INDEXER q=" << query.size(0)
+                           << " committed=" << committed
+                           << " total_keys=" << keys.size(0)
+                           << " stride=" << logits_stride;
+      return logits_storage.narrow(0, 0, query.size(0))
+          .narrow(1, 0, committed);
+    }
     torch::Tensor output = torch::empty({query.size(0), keys.size(0)},
                                         query.options().dtype(torch::kFloat32));
     output.narrow(1, 0, committed)
         .copy_(
             logits_storage.narrow(0, 0, query.size(0)).narrow(1, 0, committed));
-    if (committed < keys.size(0)) {
-      output.narrow(1, committed, keys.size(0) - committed)
-          .fill_(-std::numeric_limits<float>::infinity());
-    }
+    output.narrow(1, committed, keys.size(0) - committed)
+        .fill_(-std::numeric_limits<float>::infinity());
     LOG_FIRST_N(INFO, 4) << "V41_PREFILL_MATE_FP8_INDEXER q=" << query.size(0)
                          << " committed=" << committed
                          << " total_keys=" << keys.size(0);

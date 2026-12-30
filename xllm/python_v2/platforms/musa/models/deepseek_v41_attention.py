@@ -847,6 +847,89 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             return out.view(-1, self.n_heads, self.cfg.head_dim)
         return self.q_proj(value).view(-1, self.n_heads, self.cfg.head_dim)
 
+    def publish_source_kv_only(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        rope_table: torch.Tensor,
+        state: DeepseekV41AttentionStep,
+        *,
+        read_index: bool = True,
+    ) -> None:
+        """Publish compressed KV/index pages for a ratio-1 source layer before tail transition."""
+        if not self.owns_compressor or self.compress_ratio != 1:
+            raise RuntimeError(f"DSV4.1 layer {self.layer_id} is not a ratio-1 KV source layer")
+        if positions.dtype != torch.int64 or not positions.is_contiguous():
+            positions = positions.to(dtype=torch.int64).contiguous()
+        cache = state.caches[self.layer_id]
+        swa = state.swa_table[0:1]
+        table = state.compressed_tables[self.compress_ratio][0:1]
+        local = state.request_state[0]
+        context = state.context_lengths[0]
+        start = context - positions.numel()
+        self._publish_compressed(
+            hidden,
+            positions,
+            rope_table,
+            cache,
+            swa,
+            table,
+            local,
+            start,
+            context,
+            state.shard,
+            read_index=read_index,
+        )
+
+    def compute_keys_only(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        rope_table: torch.Tensor,
+    ) -> torch.Tensor:
+        """Project, normalize, and rotate SWA keys for a subset of rows without computing Q."""
+        if positions.dtype != torch.int64 or not positions.is_contiguous():
+            positions = positions.to(dtype=torch.int64).contiguous()
+        qkv_fp8_t = getattr(self, "_qkv_fp8_t", None)
+        qkv_col_scale = getattr(self, "_qkv_col_scale", None)
+        if (
+            qkv_fp8_t is not None
+            and qkv_col_scale is not None
+            and hidden.device.type == "musa"
+            and hidden.dtype == torch.bfloat16
+            and hidden.size(0) > 0
+            and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+        ):
+            m_rows = hidden.size(0)
+            xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(hidden.contiguous())
+            kv_fp8_t = qkv_fp8_t.narrow(1, self.cfg.q_lora_rank, self.cfg.head_dim)
+            kv_sc = qkv_col_scale.narrow(1, self.cfg.q_lora_rank, self.cfg.head_dim).contiguous()
+            raw_kv = torch._scaled_mm(
+                xf,
+                kv_fp8_t,
+                scale_a=xs,
+                scale_b=kv_sc,
+                out_dtype=torch.bfloat16,
+            )[:m_rows]
+        else:
+            raw_kv = self.kv_proj(_activation_qdq(hidden, skip=False))
+        key = self.kv_norm(raw_kv)
+        return self._rotate_key(key, positions, rope_table, skip=False)
+
+    def commit_swa_tail_only(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        rope_table: torch.Tensor,
+        state: DeepseekV41AttentionStep,
+        start_position: int,
+    ) -> None:
+        """Compute and commit only the final SWA window keys for cache-only prefill exit."""
+        keys = self.compute_keys_only(hidden, positions, rope_table)
+        ops.deepseek_v41_scatter_wide_prefill_cache_native(
+            state.caches[self.layer_id].swa, state.swa_table[0:1], start_position, keys
+        )
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -857,6 +940,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         score_table: torch.Tensor | None = None,
         visible: torch.Tensor | None = None,
         skip_tp8_allreduce: bool = False,
+        prepublished_source_kv: tuple[torch.Tensor, int, int] | None = None,
     ) -> torch.Tensor:
         if state is None:
             raise ValueError("DSV4.1 visibility lengths and scheduler-owned cache pages are required")
@@ -875,10 +959,28 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         shard = state.shard
         query_positions = positions if shard is None else positions.narrow(0, shard.start, shard.valid)
         skip_qdq = self._use_tp8_projection(state, hidden.size(0))
+        if (
+            not skip_qdq
+            and prepublished_source_kv is not None
+            and not state.is_spec_verify
+            and shard is None
+            and self._skip_verify_qdq
+            and 0 < hidden.size(0) <= 512
+            and sum(state.query_lengths) == hidden.size(0)
+            and self.n_heads == 64
+            and self.n_groups == 8
+            and self._verify_output_weight is not None
+            and bool(self._verify_library)
+        ):
+            skip_qdq = True
         w5f_max_rows = (
             _DECODE_MAX_ROWS
             if state.is_spec_verify
-            else getattr(self, "_tail_h8_max_rows", getattr(self, "_tail_h8_rows", 0))
+            else (
+                512
+                if prepublished_source_kv is not None
+                else getattr(self, "_tail_h8_max_rows", getattr(self, "_tail_h8_rows", 0))
+            )
         )
         use_w5f_fused = (
             skip_qdq
@@ -1244,6 +1346,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
                         state,
                         index,
                         shard=shard,
+                        prepublished_source_kv=prepublished_source_kv if index == 0 else None,
                     )
                 )
             token_offset = end
@@ -1700,6 +1803,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         local: Dsv41RequestAttentionState | None = None,
         pending_writes: Dsv41PendingWrites | None = None,
         shard: Dsv41PrefillShard | None = None,
+        prepublished_source_kv: tuple[torch.Tensor, int, int] | None = None,
     ) -> torch.Tensor:
         count = positions.numel()
         if count > _PREFILL_MAX_ROWS or (step.is_spec_verify and count > 16):
@@ -1714,7 +1818,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             table = step.compressed_tables[self.compress_ratio][request : request + 1]
             if local is None:
                 local = step.request_state[request]
-            if self.owns_compressor:
+            if self.owns_compressor and prepublished_source_kv is None:
                 self._publish_compressed(
                     hidden, positions, rope_table, cache, swa, table, local, start, context, shard, pending=pending_writes
                 )
@@ -1751,6 +1855,46 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             # The fused read already includes the current path's keys. Publish
             # only the winning prefix when the worker resolves the tree.
             pending_writes.append((Dsv41SwaScatter(cache.swa, slots), key))
+            return result
+        if prepublished_source_kv is not None:
+            key_full, key_start, swa_floor = prepublished_source_kv
+            key_keep = key_full.shape[0]
+            no_past_needed = (key_start > 0 and key_keep >= 2 * window) or (
+                getattr(self, "_skip_dummy_ring_cat", True)
+                and key_start == 0
+                and swa_floor == 0
+                and key_keep >= window
+            )
+            allow_cache = not step.is_spec_verify
+            rows, base_rows, picks_start = _prefill_kv_rows(
+                cache,
+                swa,
+                key_full,
+                key_start,
+                window,
+                compressed,
+                skip_dummy_ring=no_past_needed,
+                local=local,
+                source_layer=getattr(self, "source_layer", -1),
+                layer_id=getattr(self, "layer_id", -1),
+                allow_stash=allow_cache,
+            )
+            if no_past_needed and key_start > 0:
+                picks_start = key_start + window
+            picks = _prefill_sparse_picks(
+                query_positions,
+                topk,
+                picks_start,
+                swa_floor,
+                window,
+                base_rows,
+                0 if compressed is None else compressed.shape[0],
+                local=local,
+                layer_id=getattr(self, "layer_id", -1),
+                allow_cache=allow_cache,
+            )
+            result = self._sparse_attention(query, rows, picks)
+            ops.deepseek_v41_scatter_wide_prefill_cache_native(cache.swa, swa, key_start, key_full)
             return result
         swa_floor = step.request_state[request].swa_floor
         skip_dummy_ring = (
@@ -1832,6 +1976,8 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             and shard.width % 2 == 0
             and last_valid >= 2
         )
+        published_keys: torch.Tensor | None = None
+        published_indices: torch.Tensor | None = None
         if can_local_r1:
             assert shard is not None
             local_latents = self.compressor_kv(hidden)
@@ -1857,6 +2003,8 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             )
             ops.deepseek_v41_paged_scatter_commit(cache.key, table, all_keys, positions, 1)
             ops.deepseek_v41_paged_scatter_commit(cache.index, table, all_indices, positions, 1)
+            published_keys = all_keys
+            published_indices = all_indices
             if "LOCAL_COMPRESSOR_PUBLISH_R1" not in _LOGGED_ATTN_MARKERS:
                 _LOGGED_ATTN_MARKERS.add("LOCAL_COMPRESSOR_PUBLISH_R1")
                 logger.info(
@@ -1913,6 +2061,8 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             all_starts = torch.arange(total_pairs, dtype=torch.int64, device=hidden.device) * 2 + start
             ops.deepseek_v41_paged_scatter_commit(cache.key, table, all_keys, all_starts, 2)
             ops.deepseek_v41_paged_scatter_commit(cache.index, table, all_indices, all_starts, 2)
+            published_keys = all_keys
+            published_indices = all_indices
             if shard.count % 2 == 1:
                 owner_local = shard.world - 1
                 tail_pair = local_values_v.new_empty((2, local_values_v.size(1)))
@@ -1972,6 +2122,8 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             if pending is None:
                 ops.deepseek_v41_paged_scatter_commit(cache.key, table, keys, starts, self.compress_ratio)
                 ops.deepseek_v41_paged_scatter_commit(cache.index, table, indices, starts, self.compress_ratio)
+                published_keys = keys
+                published_indices = indices
         committed = context // self.compress_ratio
         local.source_layer = self.layer_id
         local.topk = None
@@ -1980,21 +2132,34 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         if committed:
             if committed > table.shape[1] * cache.key.shape[1]:
                 raise ValueError("DSV4.1 compressed block table does not cover the full prefix")
-            # A tree branch owns only its tail. Do not publish speculative rows into shared pages.
-            ratio = self.compress_ratio
-            prefix = committed if pending is None else start // ratio
-            visible = positions.new_full((1,), prefix)
-            gather_rows = prefix
-            capacity = committed
-            local.keys = ops.deepseek_v41_paged_gather(cache.key, table, gather_rows, visible, capacity)
-            # Only the scoring ranks need the prefix. All ranks still stage their own tail.
-            if read_index:
-                local.indices = ops.deepseek_v41_paged_gather(cache.index, table, gather_rows, visible, capacity)
-            if pending is not None and prefix < committed:
-                if starts.numel() != committed - prefix:
-                    raise RuntimeError("DSV4.1 compressed tail does not match the completed groups")
-                local.keys[prefix:].copy_(keys)
-                local.indices[prefix:].copy_(indices)
-                ready = range(ratio - start % ratio, context - start + 1, ratio)
-                pending.append((Dsv41CompressedScatter(cache.key, table, starts, ratio, ready), keys))
-                pending.append((Dsv41CompressedScatter(cache.index, table, starts, ratio, ready), indices))
+            if (
+                pending is None
+                and start == 0
+                and published_keys is not None
+                and published_indices is not None
+                and published_keys.shape[0] == committed
+                and published_indices.shape[0] == committed
+                and hidden.device.type == "musa"
+            ):
+                local.keys = published_keys.contiguous()
+                if read_index:
+                    local.indices = published_indices.contiguous()
+            else:
+                # A tree branch owns only its tail. Do not publish speculative rows into shared pages.
+                ratio = self.compress_ratio
+                prefix = committed if pending is None else start // ratio
+                visible = positions.new_full((1,), prefix)
+                gather_rows = prefix
+                capacity = committed
+                local.keys = ops.deepseek_v41_paged_gather(cache.key, table, gather_rows, visible, capacity)
+                # Only the scoring ranks need the prefix. All ranks still stage their own tail.
+                if read_index:
+                    local.indices = ops.deepseek_v41_paged_gather(cache.index, table, gather_rows, visible, capacity)
+                if pending is not None and prefix < committed:
+                    if starts.numel() != committed - prefix:
+                        raise RuntimeError("DSV4.1 compressed tail does not match the completed groups")
+                    local.keys[prefix:].copy_(keys)
+                    local.indices[prefix:].copy_(indices)
+                    ready = range(ratio - start % ratio, context - start + 1, ratio)
+                    pending.append((Dsv41CompressedScatter(cache.key, table, starts, ratio, ready), keys))
+                    pending.append((Dsv41CompressedScatter(cache.index, table, starts, ratio, ready), indices))

@@ -62,12 +62,13 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
   CHECK_LE(kv.size(0), std::numeric_limits<int32_t>::max());
   CHECK_GT(indices.size(1), 0);
   CHECK_LE(indices.size(1), 4096);
-  CHECK_LE(query.size(0), 512);
+  CHECK_LE(query.size(0), 65536);
   CHECK(std::isfinite(scale) && scale > 0.0);
   CHECK(!library_path.empty());
   torch::DeviceGuard guard(query.device());
+  const int64_t total_q = query.size(0);
   torch::Tensor output = torch::empty(query.sizes(), query.options());
-  if (query.size(0) == 0) {
+  if (total_q == 0) {
     return output;
   }
   torch::Tensor picks = indices;
@@ -83,8 +84,7 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
     const int64_t padding = (64 - indices.size(1) % 64) % 64;
     if (padding != 0) {
       picks = torch::cat(
-          {picks, torch::full({query.size(0), padding}, -1, picks.options())},
-          -1);
+          {picks, torch::full({total_q, padding}, -1, picks.options())}, -1);
     }
   }
   const torch::Tensor q = query.contiguous();
@@ -95,6 +95,8 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
   // The kernel uses exp2 internally. The sink remains the original logit;
   // its log2 conversion is inside the donor kernel, as in its Python API.
   constexpr double kLog2E = 1.44269504;
+  constexpr int64_t kMateQueryTile = 512;
+  const int64_t max_tile = std::min<int64_t>(total_q, kMateQueryTile);
   TvmffiStreamGuard stream_guard(query.device());
   using WsMap =
       std::unordered_map<uint64_t, std::pair<torch::Tensor, torch::Tensor>>;
@@ -114,33 +116,47 @@ torch::Tensor run_mate_sparse_attention(const torch::Tensor& query,
     std::lock_guard<std::mutex> lock(*ws_mu);
     auto it = ws_map->find(key);
     if (it != ws_map->end()) {
-      max_logits = it->second.first.narrow(0, 0, query.size(0));
-      lse = it->second.second.narrow(0, 0, query.size(0));
+      max_logits = it->second.first.narrow(0, 0, max_tile);
+      lse = it->second.second.narrow(0, 0, max_tile);
     } else if (!is_stream_capturing()) {
       const torch::TensorOptions opts = query.options().dtype(torch::kFloat32);
-      torch::Tensor buf_max = torch::empty({512, heads}, opts);
-      torch::Tensor buf_lse = torch::empty({512, heads}, opts);
-      max_logits = buf_max.narrow(0, 0, query.size(0));
-      lse = buf_lse.narrow(0, 0, query.size(0));
+      torch::Tensor buf_max = torch::empty({kMateQueryTile, heads}, opts);
+      torch::Tensor buf_lse = torch::empty({kMateQueryTile, heads}, opts);
+      max_logits = buf_max.narrow(0, 0, max_tile);
+      lse = buf_lse.narrow(0, 0, max_tile);
       ws_map->emplace(key,
                       std::make_pair(std::move(buf_max), std::move(buf_lse)));
     }
   }
   if (!max_logits.defined()) {
-    max_logits = torch::empty({query.size(0), heads},
+    max_logits = torch::empty({max_tile, heads},
                               query.options().dtype(torch::kFloat32));
     lse = torch::empty_like(max_logits);
   }
-  run(to_ffi_tensor(q),
-      to_ffi_tensor(keys),
-      to_ffi_tensor(picks),
-      to_ffi_tensor(output),
-      to_ffi_tensor(max_logits),
-      to_ffi_tensor(lse),
-      to_ffi_tensor(bias),
-      scale * kLog2E,
-      /*persistent_blocks=*/int64_t{0},
-      /*kv_span_bytes=*/tensor_byte_span(keys));
+  const int64_t kv_span_bytes = tensor_byte_span(keys);
+  for (int64_t start = 0; start < total_q; start += kMateQueryTile) {
+    const int64_t tile = std::min<int64_t>(kMateQueryTile, total_q - start);
+    const torch::Tensor q_tile =
+        (start == 0 && tile == total_q) ? q : q.narrow(0, start, tile);
+    const torch::Tensor picks_tile =
+        (start == 0 && tile == total_q) ? picks : picks.narrow(0, start, tile);
+    const torch::Tensor out_tile =
+        (start == 0 && tile == total_q) ? output : output.narrow(0, start, tile);
+    const torch::Tensor max_tile_t =
+        (tile == max_tile) ? max_logits : max_logits.narrow(0, 0, tile);
+    const torch::Tensor lse_tile_t =
+        (tile == max_tile) ? lse : lse.narrow(0, 0, tile);
+    run(to_ffi_tensor(q_tile),
+        to_ffi_tensor(keys),
+        to_ffi_tensor(picks_tile),
+        to_ffi_tensor(out_tile),
+        to_ffi_tensor(max_tile_t),
+        to_ffi_tensor(lse_tile_t),
+        to_ffi_tensor(bias),
+        scale * kLog2E,
+        /*persistent_blocks=*/int64_t{0},
+        /*kv_span_bytes=*/kv_span_bytes);
+  }
   return output;
 }
 

@@ -401,45 +401,125 @@ __global__ void dsv41_scatter_wide_prefill_cache_kernel(
 }
 
 template <typename IndexT>
+__global__ void dsv41_scatter_wide_prefill_cache_direct_kernel(
+    const IndexT* __restrict__ table,
+    const uint16_t* __restrict__ values,
+    uint16_t* __restrict__ cache,
+    int64_t start_position,
+    int32_t rows,
+    int64_t table_blocks,
+    int64_t cache_blocks,
+    int64_t block_rows,
+    int64_t width) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= rows) {
+    return;
+  }
+  const int64_t position = start_position + row;
+  const int64_t block =
+      static_cast<int64_t>(table[(position / block_rows) % table_blocks]);
+  if (block < 0 || block >= cache_blocks) {
+    return;
+  }
+  // Preserve latest-wins semantics if the ring table aliases physical blocks.
+  for (int64_t r2 = static_cast<int64_t>(row) + block_rows; r2 < rows;
+       r2 += block_rows) {
+    const int64_t p2 = start_position + r2;
+    const int64_t b2 =
+        static_cast<int64_t>(table[(p2 / block_rows) % table_blocks]);
+    if (b2 == block) {
+      return;
+    }
+  }
+  const int64_t slot = block * block_rows + position % block_rows;
+  const uint16_t* src = values + static_cast<int64_t>(row) * width;
+  uint16_t* dst = cache + slot * width;
+  const uintptr_t ptr_or =
+      reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst);
+  if ((width & 7) == 0 && (ptr_or & 15u) == 0u) {
+    const int64_t vec_width = width >> 3;
+    const uint4* src_v = reinterpret_cast<const uint4*>(src);
+    uint4* dst_v = reinterpret_cast<uint4*>(dst);
+    for (int64_t col = threadIdx.x; col < vec_width; col += blockDim.x) {
+      dst_v[col] = src_v[col];
+    }
+  } else {
+    for (int64_t column = threadIdx.x; column < width; column += blockDim.x) {
+      dst[column] = src[column];
+    }
+  }
+}
+
+template <typename IndexT>
 void launch_dsv41_scatter_wide_prefill_cache(const torch::Tensor& cache,
                                              const torch::Tensor& table,
                                              int64_t start_position,
                                              const torch::Tensor& values) {
-  torch::Tensor owners = torch::zeros({cache.size(0) * cache.size(1)},
-                                      table.options().dtype(torch::kInt32));
   const musaStream_t stream = c10::musa::getCurrentMUSAStream().stream();
-  const int32_t rows = static_cast<int32_t>(values.size(0));
-  constexpr int32_t kOwnerThreads = 128;
+  const int64_t table_blocks = table.size(1);
+  const int64_t cache_blocks = cache.size(0);
+  const int64_t block_rows = cache.size(1);
+  const int64_t width = cache.size(2);
+  const int64_t total_rows = values.size(0);
+  // Modular ring addressing repeats every table_blocks * block_rows tokens;
+  // earlier rows are strictly overwritten by rows exactly one period later.
+  const int64_t period = table_blocks * block_rows;
+  const int64_t row_offset =
+      (period > 0 && total_rows > period) ? (total_rows - period) : 0;
+  const int32_t eff_rows = static_cast<int32_t>(total_rows - row_offset);
+  const int64_t eff_start = start_position + row_offset;
   const IndexT* blocks = table.data_ptr<IndexT>();
-  const uint16_t* input = reinterpret_cast<const uint16_t*>(values.data_ptr());
+  const uint16_t* input =
+      reinterpret_cast<const uint16_t*>(values.data_ptr()) +
+      row_offset * width;
   uint16_t* output = reinterpret_cast<uint16_t*>(cache.data_ptr());
+  if (table_blocks <= 32) {
+    dsv41_scatter_wide_prefill_cache_direct_kernel<IndexT>
+        <<<static_cast<uint32_t>(eff_rows),
+           kScatterCacheBlockSize,
+           0,
+           stream>>>(blocks,
+                     input,
+                     output,
+                     eff_start,
+                     eff_rows,
+                     table_blocks,
+                     cache_blocks,
+                     block_rows,
+                     width);
+    check_musa_kernel_launch("dsv41 wide prefill cache direct commit");
+    return;
+  }
+  torch::Tensor owners = torch::zeros({cache_blocks * block_rows},
+                                      table.options().dtype(torch::kInt32));
+  constexpr int32_t kOwnerThreads = 128;
   int32_t* owner = owners.data_ptr<int32_t>();
   dsv41_scatter_wide_prefill_cache_kernel<IndexT, true>
-      <<<(rows + kOwnerThreads - 1) / kOwnerThreads,
+      <<<(eff_rows + kOwnerThreads - 1) / kOwnerThreads,
          kOwnerThreads,
          0,
          stream>>>(blocks,
                    input,
                    output,
                    owner,
-                   start_position,
-                   rows,
-                   table.size(1),
-                   cache.size(0),
-                   cache.size(1),
-                   cache.size(2));
+                   eff_start,
+                   eff_rows,
+                   table_blocks,
+                   cache_blocks,
+                   block_rows,
+                   width);
   check_musa_kernel_launch("dsv41 wide prefill cache ownership");
   dsv41_scatter_wide_prefill_cache_kernel<IndexT, false>
-      <<<rows, kScatterCacheBlockSize, 0, stream>>>(blocks,
-                                                    input,
-                                                    output,
-                                                    owner,
-                                                    start_position,
-                                                    rows,
-                                                    table.size(1),
-                                                    cache.size(0),
-                                                    cache.size(1),
-                                                    cache.size(2));
+      <<<eff_rows, kScatterCacheBlockSize, 0, stream>>>(blocks,
+                                                        input,
+                                                        output,
+                                                        owner,
+                                                        eff_start,
+                                                        eff_rows,
+                                                        table_blocks,
+                                                        cache_blocks,
+                                                        block_rows,
+                                                        width);
   check_musa_kernel_launch("dsv41 wide prefill cache commit");
 }
 

@@ -176,13 +176,14 @@ __global__ void __launch_bounds__(kThreads)
                                  int32_t width,
                                  int32_t count,
                                  int32_t sort_len,
-                                 int32_t pos_ratio) {
+                                 int32_t pos_ratio,
+                                 int64_t score_row_stride) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
   const int32_t lane = tid & 31;
 
-  const float* score_row = scores + static_cast<int64_t>(row) * width;
+  const float* score_row = scores + static_cast<int64_t>(row) * score_row_stride;
   const bool* cand_row = candidates != nullptr
                              ? candidates + static_cast<int64_t>(row) * width
                              : nullptr;
@@ -503,9 +504,10 @@ __global__ void __launch_bounds__(kThreads)
         IndexerSelectionState* __restrict__ st,
         int32_t width,
         int32_t count,
-        int32_t pos_ratio) {
+        int32_t pos_ratio,
+        int64_t score_row_stride) {
   const int32_t q = static_cast<int32_t>(blockIdx.y);
-  scores += static_cast<int64_t>(q) * width;
+  scores += static_cast<int64_t>(q) * score_row_stride;
   if constexpr (HasCand) {
     cand += static_cast<int64_t>(q) * width;
   }
@@ -747,9 +749,10 @@ __global__ void __launch_bounds__(kThreads) indexer_multiblock_histogram_kernel(
     uint32_t* __restrict__ part_hist0,  // [Q, 16, 256]
     uint32_t* __restrict__ part_low16,  // [Q, 16]
     int32_t width,
-    int32_t pos_ratio) {
+    int32_t pos_ratio,
+    int64_t score_row_stride) {
   const int32_t q = static_cast<int32_t>(blockIdx.y);
-  scores += static_cast<int64_t>(q) * width;
+  scores += static_cast<int64_t>(q) * score_row_stride;
   if (cand != nullptr) {
     cand += static_cast<int64_t>(q) * width;
   }
@@ -916,9 +919,10 @@ __global__ void __launch_bounds__(kThreads)
                                      const bool* __restrict__ cand,
                                      IndexerSelectionState* __restrict__ st,
                                      uint32_t* __restrict__ part_hist1,
-                                     int32_t width) {
+                                     int32_t width,
+                                     int64_t score_row_stride) {
   const int32_t q = static_cast<int32_t>(blockIdx.y);
-  scores += static_cast<int64_t>(q) * width;
+  scores += static_cast<int64_t>(q) * score_row_stride;
   if constexpr (HasCand) {
     cand += static_cast<int64_t>(q) * width;
   }
@@ -1112,9 +1116,10 @@ __global__ void __launch_bounds__(kThreads)
         int32_t* __restrict__ out_row,
         int32_t width,
         int32_t count,
-        int32_t sort_len) {
+        int32_t sort_len,
+        int64_t score_row_stride) {
   const int32_t q = static_cast<int32_t>(blockIdx.y);
-  scores += static_cast<int64_t>(q) * width;
+  scores += static_cast<int64_t>(q) * score_row_stride;
   if (cand != nullptr) {
     cand += static_cast<int64_t>(q) * width;
   }
@@ -1246,12 +1251,13 @@ __global__ void __launch_bounds__(kThreads)
                                      int32_t topk_blocks,
                                      int32_t block_size,
                                      int32_t num_blocks,
-                                     int32_t pos_ratio) {
+                                     int32_t pos_ratio,
+                                     int64_t score_row_stride) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
 
-  const float* score_row = scores + static_cast<int64_t>(row) * width;
+  const float* score_row = scores + static_cast<int64_t>(row) * score_row_stride;
   bool* out_row = output + static_cast<int64_t>(row) * width;
 
   const int64_t raw_in = static_cast<int64_t>(visible[row]);
@@ -1584,7 +1590,8 @@ __global__ void __launch_bounds__(1024)
                                 int32_t* __restrict__ output,
                                 int32_t width,
                                 int32_t count,
-                                int32_t pos_ratio) {
+                                int32_t pos_ratio,
+                                int64_t score_row_stride) {
   constexpr int32_t kT = 1024;
   extern __shared__ uint16_t s_key[];
   __shared__ uint32_t hp[16][256];
@@ -1599,7 +1606,7 @@ __global__ void __launch_bounds__(1024)
   const int32_t lane = tid & 31;
   const uint32_t lmask = (lane == 0) ? 0u : ((1u << lane) - 1u);
 
-  const float* s_row = scores + static_cast<int64_t>(q) * width;
+  const float* s_row = scores + static_cast<int64_t>(q) * score_row_stride;
   const uint8_t* c_row = (cand != nullptr)
                              ? (reinterpret_cast<const uint8_t*>(cand) +
                                 static_cast<int64_t>(q) * width)
@@ -1979,7 +1986,10 @@ torch::Tensor indexer_select_native_impl(
   CHECK_LE(pos_ratio, std::numeric_limits<int32_t>::max());
   const int32_t ratio_i32 = static_cast<int32_t>(pos_ratio);
   torch::DeviceGuard guard(scores.device());
-  const torch::Tensor s_contig = scores.contiguous();
+  const bool row_contiguous =
+      scores.stride(1) == 1 && scores.stride(0) >= scores.size(1);
+  const torch::Tensor s_contig = row_contiguous ? scores : scores.contiguous();
+  const int64_t score_row_stride = s_contig.stride(0);
   const torch::Tensor v_contig = visible.contiguous();
   torch::Tensor c_contig;
   if (candidates.has_value()) {
@@ -2008,7 +2018,7 @@ torch::Tensor indexer_select_native_impl(
   // uncached capture streams receive nullptr and use the stateless path.
   uint32_t* const p0_arrivals =
       get_or_create_p0_arrivals(s_contig.device(), stream);
-  if (bf16_scores_guaranteed && num_q >= 1 && num_q <= 128 && width > 0 &&
+  if (bf16_scores_guaranteed && num_q >= 1 && num_q <= 4096 && width > 0 &&
       count > 0 && width <= 32768 && count <= kMaxTopK) {
     static std::once_flag smem_select_attr_once;
     std::call_once(smem_select_attr_once, []() {
@@ -2030,7 +2040,8 @@ torch::Tensor indexer_select_native_impl(
               output.data_ptr<int32_t>(),
               width,
               count,
-              ratio_i32);
+              ratio_i32,
+              score_row_stride);
     } else {
       smem_select_1024_u32_kernel<int32_t>
           <<<static_cast<uint32_t>(num_q), 1024, smem_bytes, stream>>>(
@@ -2040,7 +2051,8 @@ torch::Tensor indexer_select_native_impl(
               output.data_ptr<int32_t>(),
               width,
               count,
-              ratio_i32);
+              ratio_i32,
+              score_row_stride);
     }
     check_musa_kernel_launch(
         "V4.1 1024-thread zero-contention smem BF16 select");
@@ -2088,7 +2100,8 @@ torch::Tensor indexer_select_native_impl(
                                                   state,
                                                   width,
                                                   count,
-                                                  ratio_i32);
+                                                  ratio_i32,
+                                                  score_row_stride);
           } else {
             indexer_multiblock_pass0_reduce_kernel<VisibleT, true, false>
                 <<<blocks, kThreads, 0, stream>>>(values,
@@ -2100,7 +2113,8 @@ torch::Tensor indexer_select_native_impl(
                                                   state,
                                                   width,
                                                   count,
-                                                  ratio_i32);
+                                                  ratio_i32,
+                                                  score_row_stride);
           }
         } else {
           if (has_cand) {
@@ -2114,7 +2128,8 @@ torch::Tensor indexer_select_native_impl(
                                                   state,
                                                   width,
                                                   count,
-                                                  ratio_i32);
+                                                  ratio_i32,
+                                                  score_row_stride);
           } else {
             indexer_multiblock_pass0_reduce_kernel<VisibleT, false, false>
                 <<<blocks, kThreads, 0, stream>>>(values,
@@ -2126,13 +2141,20 @@ torch::Tensor indexer_select_native_impl(
                                                   state,
                                                   width,
                                                   count,
-                                                  ratio_i32);
+                                                  ratio_i32,
+                                                  score_row_stride);
           }
         }
       } else {
         indexer_multiblock_histogram_kernel<VisibleT>
-            <<<blocks, kThreads, 0, stream>>>(
-                values, cand_ptr, lengths, hist, low, width, ratio_i32);
+            <<<blocks, kThreads, 0, stream>>>(values,
+                                              cand_ptr,
+                                              lengths,
+                                              hist,
+                                              low,
+                                              width,
+                                              ratio_i32,
+                                              score_row_stride);
         indexer_multiblock_reduce_kernel<VisibleT><<<rows, 256, 0, stream>>>(
             hist, low, lengths, state, width, count, ratio_i32);
       }
@@ -2145,26 +2167,26 @@ torch::Tensor indexer_select_native_impl(
     if (has_cand) {
       indexer_multiblock_refine_kernel<16, true>
           <<<blocks, kThreads, 0, stream>>>(
-              values, cand_ptr, state, hist, width);
+              values, cand_ptr, state, hist, width, score_row_stride);
       if (!bf16_scores_guaranteed) {
         indexer_multiblock_refine_kernel<8, true>
             <<<blocks, kThreads, 0, stream>>>(
-                values, cand_ptr, state, hist, width);
+                values, cand_ptr, state, hist, width, score_row_stride);
         indexer_multiblock_refine_kernel<0, true>
             <<<blocks, kThreads, 0, stream>>>(
-                values, cand_ptr, state, hist, width);
+                values, cand_ptr, state, hist, width, score_row_stride);
       }
     } else {
       indexer_multiblock_refine_kernel<16, false>
           <<<blocks, kThreads, 0, stream>>>(
-              values, nullptr, state, hist, width);
+              values, nullptr, state, hist, width, score_row_stride);
       if (!bf16_scores_guaranteed) {
         indexer_multiblock_refine_kernel<8, false>
             <<<blocks, kThreads, 0, stream>>>(
-                values, nullptr, state, hist, width);
+                values, nullptr, state, hist, width, score_row_stride);
         indexer_multiblock_refine_kernel<0, false>
             <<<blocks, kThreads, 0, stream>>>(
-                values, nullptr, state, hist, width);
+                values, nullptr, state, hist, width, score_row_stride);
       }
     }
     int32_t* const selected = storage + num_q * kThresholdWords;
@@ -2176,7 +2198,8 @@ torch::Tensor indexer_select_native_impl(
         output.data_ptr<int32_t>(),
         width,
         count,
-        sort_len);
+        sort_len,
+        score_row_stride);
     check_musa_kernel_launch("V4.1 full-precision multi-block indexer select");
     LOG_FIRST_N(INFO, 2) << "V41_W5Q_FP32_MULTIBLOCK_SELECT_ACTIVE num_q="
                          << num_q << " width=" << width << " count=" << count
@@ -2197,7 +2220,8 @@ torch::Tensor indexer_select_native_impl(
             width,
             count,
             sort_len,
-            ratio_i32);
+            ratio_i32,
+            score_row_stride);
   } else {
     indexer_select_native_kernel<int32_t>
         <<<static_cast<uint32_t>(s_contig.size(0)),
@@ -2211,7 +2235,8 @@ torch::Tensor indexer_select_native_impl(
             width,
             count,
             sort_len,
-            ratio_i32);
+            ratio_i32,
+            score_row_stride);
   }
   check_musa_kernel_launch("V4.1 native 2-pass radix indexer select");
   return output;
@@ -2529,7 +2554,10 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
   const int32_t ratio_i32 = static_cast<int32_t>(pos_ratio);
   const int64_t num_blocks = (scores.size(1) + block_size - 1) / block_size;
   torch::DeviceGuard guard(scores.device());
-  const torch::Tensor s_contig = scores.contiguous();
+  const bool row_contiguous =
+      scores.stride(1) == 1 && scores.stride(0) >= scores.size(1);
+  const torch::Tensor s_contig = row_contiguous ? scores : scores.contiguous();
+  const int64_t score_row_stride = s_contig.stride(0);
   const torch::Tensor v_contig = visible.contiguous();
   torch::Tensor output =
       torch::empty(s_contig.sizes(), s_contig.options().dtype(torch::kBool));
@@ -2550,7 +2578,8 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
               static_cast<int32_t>(topk_blocks),
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
-              ratio_i32);
+              ratio_i32,
+              score_row_stride);
     } else {
       indexer_candidates_native_kernel<int32_t>
           <<<static_cast<uint32_t>(s_contig.size(0)),
@@ -2564,7 +2593,8 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
               static_cast<int32_t>(topk_blocks),
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
-              ratio_i32);
+              ratio_i32,
+              score_row_stride);
     }
   } else {
     LOG_FIRST_N(INFO, 2) << "V41_NATIVE_CANDIDATES_WIDE queries="
@@ -2585,7 +2615,7 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
               ratio_i32,
-              /*score_row_stride=*/-1);
+              score_row_stride);
     } else {
       indexer_candidates_native_wide_kernel<int32_t>
           <<<static_cast<uint32_t>(s_contig.size(0)),
@@ -2600,7 +2630,7 @@ torch::Tensor deepseek_v41_indexer_candidates_native(
               static_cast<int32_t>(block_size),
               static_cast<int32_t>(num_blocks),
               ratio_i32,
-              /*score_row_stride=*/-1);
+              score_row_stride);
     }
   }
   check_musa_kernel_launch("V4.1 native 2-pass fused candidate mask expand");

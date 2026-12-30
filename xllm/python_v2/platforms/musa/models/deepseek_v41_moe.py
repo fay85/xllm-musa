@@ -253,8 +253,9 @@ class DeepseekV41MoE(nn.Module):
     _fp4_prefill_fp8_ag: bool = True
     _fp4_fuse_gate_ag: bool = True
     _fp4_fuse_min_rows: int = 128
-    _fp4_fuse_max_rows: int = 8192
+    _fp4_fuse_max_rows: int = 16384
     _fp4_compact_max_rows: int = 8192
+    _fp4_tail_compact: bool = True
 
     def __init__(
         self,
@@ -291,7 +292,9 @@ class DeepseekV41MoE(nn.Module):
         self._prefill_fp8_ep_gather = device.type == "musa" and cfg.ep_size == 8
         self._fuse_fp8_gate_ag = device.type == "musa" and cfg.ep_size == 8
         self._overlap_input_ag_gate = device.type == "musa" and cfg.ep_size == 8
-        self._prefill_shared_rs_overlap = device.type == "musa"
+        self._prefill_shared_rs_overlap = device.type == "musa" and parse_bool_env(
+            "XLLM_DSV41_PREFILL_SHARED_RS_OVERLAP", True
+        )
         self._custom_ar_bf16 = device.type == "musa"
         self._prefill_alloc_warmup = device.type == "musa"
         self._common_gather_scale: bool | None = None
@@ -309,7 +312,7 @@ class DeepseekV41MoE(nn.Module):
         self._fp4_prefill_fp8_ag = parse_bool_env("XLLM_DSV41_FP4_PREFILL_FP8_AG", True)
         self._fp4_fuse_gate_ag = parse_bool_env("XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG", True)
         self._fp4_fuse_min_rows = parse_positive_int_env("XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG_MIN_ROWS", 128)
-        self._fp4_fuse_max_rows = parse_positive_int_env("XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG_MAX_ROWS", 8192)
+        self._fp4_fuse_max_rows = parse_positive_int_env("XLLM_DSV41_FP4_PREFILL_FUSE_GATE_AG_MAX_ROWS", 16384)
         self._fp4_compact_max_rows = parse_positive_int_env("XLLM_DSV41_FP4_COMPACT_PREFILL_MAX_ROWS", 8192)
         self.register_buffer("expert_gate_up_res", None, persistent=False)
         self.register_buffer("expert_gate_up_epi", None, persistent=False)

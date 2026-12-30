@@ -22,11 +22,13 @@ and weight loading, never the weight layout or the device streams.
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import inspect
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -103,6 +105,215 @@ _LOGGED_OVERLAP_MARKERS: set[str] = set()
 
 _MUSA_STREAM_HAS_PRIORITY: bool | None = None
 _MUSA_EVENT_HAS_DEVICE: bool | None = None
+
+
+class _MegaMhcRuntime:
+    """Thin ctypes wrapper for libmegamhc.so fused mHC post + RMSNorm + next-mHC meta."""
+
+    def __init__(self, so_path: str) -> None:
+        lib = ctypes.CDLL(so_path)
+        self._lib = lib
+        self.so_path = so_path
+        self._prepare_weights = lib.megamhc_prepare_weights
+        self._prepare_weights.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        self._prepare_weights.restype = ctypes.c_int
+        self._forward = lib.megamhc_forward
+        self._forward.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        self._forward.restype = ctypes.c_int
+        self._forward_prepacked = lib.megamhc_forward_prepacked
+        self._forward_prepacked.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        self._forward_prepacked.restype = ctypes.c_int
+        self._packed_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._scratch: dict[tuple[int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+    def _get_packed(self, fn_fp32: torch.Tensor, raw_stream: int) -> torch.Tensor | None:
+        dev_idx = 0 if fn_fp32.device.index is None else int(fn_fp32.device.index)
+        key = (dev_idx, int(fn_fp32.data_ptr()))
+        cached = self._packed_cache.get(key)
+        if cached is not None and cached[0] is fn_fp32:
+            return cached[1]
+        packed = torch.empty((3, 24, 20480), dtype=torch.bfloat16, device=fn_fp32.device)
+        rc = self._prepare_weights(
+            ctypes.c_void_p(int(fn_fp32.data_ptr())),
+            ctypes.c_void_p(int(packed.data_ptr())),
+            ctypes.c_void_p(raw_stream),
+        )
+        if rc != 0:
+            logger.warning(f"megamhc_prepare_weights failed rc={rc}; falling back")
+            return None
+        self._packed_cache[key] = (fn_fp32, packed)
+        return packed
+
+    def _get_scratch(
+        self, device: torch.device, raw_stream: int, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dev_idx = 0 if device.index is None else int(device.index)
+        key = (dev_idx, raw_stream)
+        entry = self._scratch.get(key)
+        if entry is None or rows > entry[0]:
+            cap = max(rows, 2048)
+            s14 = torch.empty((cap, 5120), dtype=torch.bfloat16, device=device)
+            s15 = torch.empty((cap, 20, 2), dtype=torch.float32, device=device)
+            s16 = torch.empty((20, cap, 24), dtype=torch.float32, device=device)
+            entry = (cap, s14, s15, s16)
+            self._scratch[key] = entry
+        return entry[1], entry[2], entry[3]
+
+    def try_forward(
+        self,
+        value: torch.Tensor,
+        residual: torch.Tensor,
+        pre: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        next_fn: torch.Tensor,
+        next_scale: torch.Tensor,
+        next_base: torch.Tensor,
+        norm_weight: torch.Tensor,
+        hc_rms_eps: float,
+        norm_eps: float,
+        sinkhorn_iters: int,
+        sinkhorn_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        rows = int(value.size(0))
+        if (
+            rows < 1
+            or rows > 65535
+            or value.device.type != "musa"
+            or value.dtype != torch.bfloat16
+            or residual.dtype != torch.bfloat16
+            or norm_weight.dtype != torch.bfloat16
+            or value.shape != (rows, 5120)
+            or residual.shape != (rows, 4, 5120)
+            or next_fn.shape != (24, 20480)
+            or next_fn.dtype != torch.float32
+            or sinkhorn_iters != 20
+            or abs(sinkhorn_eps - 1e-6) >= 1e-9
+        ):
+            return None
+        is_cap = getattr(torch.musa, "is_current_stream_capturing", None)
+        if callable(is_cap) and is_cap():
+            return None
+        stream_obj = torch.musa.current_stream(value.device)
+        raw_stream = getattr(stream_obj, "musa_stream", None)
+        if raw_stream is None:
+            return None
+        raw_stream_i = int(raw_stream)
+        x = value if value.is_contiguous() else value.contiguous()
+        res = residual if residual.is_contiguous() else residual.contiguous()
+        pre_c = pre if pre.is_contiguous() else pre.contiguous()
+        post_c = post if post.is_contiguous() else post.contiguous()
+        comb_c = comb if comb.is_contiguous() else comb.contiguous()
+        fn_c = next_fn if next_fn.is_contiguous() else next_fn.contiguous()
+        sc_c = next_scale if next_scale.is_contiguous() else next_scale.contiguous()
+        bs_c = next_base if next_base.is_contiguous() else next_base.contiguous()
+        nw_c = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
+
+        new_res = torch.empty((rows, 4, 5120), dtype=torch.bfloat16, device=x.device)
+        y = torch.empty((rows, 5120), dtype=torch.bfloat16, device=x.device)
+        new_pre = torch.empty((rows, 4), dtype=torch.float32, device=x.device)
+        new_post = torch.empty((rows, 4), dtype=torch.float32, device=x.device)
+        new_comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=x.device)
+        s14, s15, s16 = self._get_scratch(x.device, raw_stream_i, rows)
+
+        args = (ctypes.c_void_p * 17)(
+            int(x.data_ptr()),
+            int(res.data_ptr()),
+            int(pre_c.data_ptr()),
+            int(post_c.data_ptr()),
+            int(comb_c.data_ptr()),
+            int(fn_c.data_ptr()),
+            int(sc_c.data_ptr()),
+            int(bs_c.data_ptr()),
+            int(nw_c.data_ptr()),
+            int(new_res.data_ptr()),
+            int(y.data_ptr()),
+            int(new_pre.data_ptr()),
+            int(new_post.data_ptr()),
+            int(new_comb.data_ptr()),
+            int(s14.data_ptr()),
+            int(s15.data_ptr()),
+            int(s16.data_ptr()),
+        )
+        if rows > 32:
+            packed = self._get_packed(fn_c, raw_stream_i)
+            if packed is None:
+                return None
+            rc = self._forward_prepacked(
+                args,
+                rows,
+                float(hc_rms_eps),
+                float(norm_eps),
+                ctypes.c_void_p(raw_stream_i),
+                ctypes.c_void_p(int(packed.data_ptr())),
+            )
+        else:
+            rc = self._forward(
+                args,
+                rows,
+                float(hc_rms_eps),
+                float(norm_eps),
+                ctypes.c_void_p(raw_stream_i),
+            )
+        if rc != 0:
+            logger.warning(f"megamhc_forward failed rc={rc} rows={rows}; falling back")
+            return None
+        if "MEGAMHC_ACTIVE" not in _LOGGED_OVERLAP_MARKERS:
+            _LOGGED_OVERLAP_MARKERS.add("MEGAMHC_ACTIVE")
+            logger.info(f"V41_PY_MEGAMHC_ACTIVE rows={rows} so={self.so_path}")
+        return new_res, y, new_pre, new_post, new_comb
+
+
+_MEGAMHC_CACHE: dict[str, _MegaMhcRuntime | None] = {}
+
+
+def _resolve_megamhc_runtime(library_path: str) -> _MegaMhcRuntime | None:
+    if not parse_bool_env("XLLM_DSV41_MEGAMHC", True):
+        return None
+    candidates: list[Path] = []
+    explicit = os.getenv("XLLM_DSV41_MEGAMHC_SO", "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    for env_name in ("XLLM_DSV41_OPS_DIR", "XLLM_DSV41_FP4_MATE_DIR", "XLLM_DSV41_MATE_MHC_DIR", "XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR"):
+        val = os.getenv(env_name, "").strip()
+        if val:
+            base = Path(val)
+            candidates.append(base / "custom_kernels" / "megamhc" / "libmegamhc.so")
+            candidates.append(base.parent / "custom_kernels" / "megamhc" / "libmegamhc.so")
+    if library_path:
+        lib_p = Path(library_path)
+        candidates.append(lib_p.parent / "custom_kernels" / "megamhc" / "libmegamhc.so")
+        candidates.append(lib_p.parent.parent / "custom_kernels" / "megamhc" / "libmegamhc.so")
+    so_path = ""
+    for cand in candidates:
+        if cand.is_file():
+            so_path = str(cand)
+            break
+    if not so_path:
+        return None
+    if so_path in _MEGAMHC_CACHE:
+        return _MEGAMHC_CACHE[so_path]
+    try:
+        rt = _MegaMhcRuntime(so_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Failed to load MegaMHC from {so_path}: {exc}")
+        _MEGAMHC_CACHE[so_path] = None
+        return None
+    _MEGAMHC_CACHE[so_path] = rt
+    return rt
 
 
 def mhc_meta_overlap_context(device: torch.device) -> tuple[object, object, object]:
@@ -202,6 +413,7 @@ class DeepseekV41DecoderLayer(nn.Module):
     _cross_layer_norm: bool = False
     _mhc_meta_overlap: bool = False
     _tail_fast_mhc_max_rows: int = 128
+    _megamhc: _MegaMhcRuntime | None = None
 
     def __init__(
         self,
@@ -285,6 +497,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         self._fused_ar_max_m = MAX_FUSED_MHC_ROWS
         self._cross_layer_norm = self._use_fused_ar_mhc
         self._mhc_meta_overlap = device.type == "musa"
+        self._megamhc = (
+            _resolve_megamhc_runtime(library_path)
+            if (device.type == "musa" and dtype == torch.bfloat16 and cfg.hc_mult == 4 and cfg.hidden_size == 5120)
+            else None
+        )
 
     def _post(
         self, value: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor, local_prefill: bool
@@ -327,9 +544,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             return ops.deepseek_v41_mhc_bf16_rms_meta(
                 flat, raw, scale, base, self.cfg.rms_norm_eps, self.cfg.hc_sinkhorn_iters, self.cfg.hc_eps
             )
-        # The bounded replay window stays on every rank. Exclude equal-sized verify batches.
+        # The bounded replay window (and short unpartitioned prefill) stays on every rank.
         full_window = (
-            self._tail_meta and not is_spec_verify and 0 < residual.size(0) <= self._tail_fast_mhc_max_rows
+            not is_spec_verify
+            and not partitioned
+            and 0 < residual.size(0) <= (self._tail_fast_mhc_max_rows if self._tail_meta else 128)
         )
         if self._mhc_directory and ((partitioned and 8 < local_rows < 512) or full_window):
             return ops.deepseek_v41_mhc_prenorm_meta(
@@ -385,45 +604,52 @@ class DeepseekV41DecoderLayer(nn.Module):
         image_token_id: int,
         *,
         precomputed_input_norm: torch.Tensor | None = None,
+        precomputed_attn_meta: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         next_norm_spec: tuple[torch.Tensor, float] | None = None,
+        next_mega_spec: tuple[torch.Tensor, float, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        next_meta_out: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        prepublished_source_kv: tuple[torch.Tensor, int, int] | None = None,
         last_row_only: bool = False,
         selected_rows: torch.Tensor | None = None,
         record_after_attn: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         use_wmma = state.is_spec_verify and 0 < hidden.size(0) <= self._wmma_max_rows
         attn_meta_join: tuple[object, object] | None = None
-        if self._mhc_meta_overlap and state.is_spec_verify and state.shard is None and hidden.device.type == "musa":
-            main_stream = torch.musa.current_stream(hidden.device)
-            mhc_side, mhc_fork, mhc_join = mhc_meta_overlap_context(hidden.device)
-            if mhc_side != main_stream:
-                hidden_c = hidden.contiguous()
-                mhc_fork.record(main_stream)
-                mhc_side.wait_event(mhc_fork)
-                hidden_c.record_stream(mhc_side)
-                with torch.musa.stream(mhc_side):
-                    attn_pre, attn_post, attn_comb = self._hc_metadata(
-                        hidden_c,
-                        self.hc_attn_fn,
-                        self.hc_attn_scale,
-                        self.hc_attn_base,
-                        self.hc_attn_bf16,
-                        partitioned=False,
-                        is_spec_verify=True,
-                        wmma_weight=self.hc_attn_wmma if use_wmma else None,
-                    )
-                mhc_join.record(mhc_side)
-                attn_meta_join = (main_stream, mhc_join)
-                hidden = hidden_c
-                if "MHC_META_OVERLAP" not in _LOGGED_OVERLAP_MARKERS:
-                    _LOGGED_OVERLAP_MARKERS.add("MHC_META_OVERLAP")
-                    logger.info(f"V41_PY_MHC_META_OVERLAP_ACTIVE rows={hidden.size(0)}")
-        if attn_meta_join is None:
-            attn_pre, attn_post, attn_comb = self._hc_metadata(
-                hidden, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.hc_attn_bf16,
-                partitioned=state.shard is not None,
-                is_spec_verify=state.is_spec_verify,
-                wmma_weight=self.hc_attn_wmma if use_wmma else None,
-            )
+        if precomputed_attn_meta is not None:
+            attn_pre, attn_post, attn_comb = precomputed_attn_meta
+        else:
+            if self._mhc_meta_overlap and state.is_spec_verify and state.shard is None and hidden.device.type == "musa":
+                main_stream = torch.musa.current_stream(hidden.device)
+                mhc_side, mhc_fork, mhc_join = mhc_meta_overlap_context(hidden.device)
+                if mhc_side != main_stream:
+                    hidden_c = hidden.contiguous()
+                    mhc_fork.record(main_stream)
+                    mhc_side.wait_event(mhc_fork)
+                    hidden_c.record_stream(mhc_side)
+                    with torch.musa.stream(mhc_side):
+                        attn_pre, attn_post, attn_comb = self._hc_metadata(
+                            hidden_c,
+                            self.hc_attn_fn,
+                            self.hc_attn_scale,
+                            self.hc_attn_base,
+                            self.hc_attn_bf16,
+                            partitioned=False,
+                            is_spec_verify=True,
+                            wmma_weight=self.hc_attn_wmma if use_wmma else None,
+                        )
+                    mhc_join.record(mhc_side)
+                    attn_meta_join = (main_stream, mhc_join)
+                    hidden = hidden_c
+                    if "MHC_META_OVERLAP" not in _LOGGED_OVERLAP_MARKERS:
+                        _LOGGED_OVERLAP_MARKERS.add("MHC_META_OVERLAP")
+                        logger.info(f"V41_PY_MHC_META_OVERLAP_ACTIVE rows={hidden.size(0)}")
+            if attn_meta_join is None:
+                attn_pre, attn_post, attn_comb = self._hc_metadata(
+                    hidden, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.hc_attn_bf16,
+                    partitioned=state.shard is not None,
+                    is_spec_verify=state.is_spec_verify,
+                    wmma_weight=self.hc_attn_wmma if use_wmma else None,
+                )
         # The last source has already gathered the full window on each rank.
         full_window = (
             self._tail_norm
@@ -432,9 +658,16 @@ class DeepseekV41DecoderLayer(nn.Module):
             and sum(state.query_lengths) == hidden.size(0)
             and 0 < hidden.size(0) <= self._tail_fast_mhc_max_rows
         )
+        can_shard_fused_norm = (
+            state.shard is not None
+            and not state.is_spec_verify
+            and self._fast_prefill_post
+            and self.cfg.hidden_size == 5120
+            and 0 < hidden.size(0) <= 1024
+        )
         if precomputed_input_norm is not None:
             local = precomputed_input_norm
-        elif full_window or (
+        elif full_window or can_shard_fused_norm or (
             self._use_fused_ar_mhc
             and state.is_spec_verify
             and state.shard is None
@@ -451,7 +684,17 @@ class DeepseekV41DecoderLayer(nn.Module):
             and hidden.size(0) <= self._fused_ar_max_m
             and self.attention.can_skip_tp8_allreduce(state, hidden.size(0))
         )
-        attended = self.attention(local, positions, rope_table, state=state, skip_tp8_allreduce=try_fuse_attn)
+        if prepublished_source_kv is not None:
+            attended = self.attention(
+                local,
+                positions,
+                rope_table,
+                state=state,
+                skip_tp8_allreduce=try_fuse_attn,
+                prepublished_source_kv=prepublished_source_kv,
+            )
+        else:
+            attended = self.attention(local, positions, rope_table, state=state, skip_tp8_allreduce=try_fuse_attn)
         if record_after_attn:
             record_layer_event(self.layer_id)
         if attn_meta_join is not None:
@@ -488,7 +731,48 @@ class DeepseekV41DecoderLayer(nn.Module):
                 logger.info(f"V41_PY_MK_LATE_L39_LAST1_ACTIVE orig_rows={orig_rows}")
         ffn_local_fp8: torch.Tensor | None = None
         ffn_local_fp8_scale: float | None = None
-        if try_fuse_attn:
+        ffn_meta_precomputed = False
+        fp8_scale: float | None = None
+        if not try_fuse_attn and not full_window and state.shard is not None:
+            can_fuse_norm_fp8 = (
+                hidden.size(0) > 0
+                and hidden.dtype == torch.bfloat16
+                and self.ffn_norm.weight.dtype == torch.bfloat16
+                and (hidden.size(2) % 8) == 0
+                and hidden.size(2) <= 32768
+                and hasattr(torch.ops.xllm_ops, "rms_norm_quant_fp8_static")
+            )
+            fp8_scale_fn = getattr(self.moe, "partitioned_prefill_fp8_scale", None) if can_fuse_norm_fp8 else None
+            fp8_scale = fp8_scale_fn(state.shard, hidden.device) if fp8_scale_fn is not None else None
+        megamhc = getattr(self, "_megamhc", None)
+        megamhc_mid = None
+        if (
+            megamhc is not None
+            and not try_fuse_attn
+            and not state.is_spec_verify
+            and not last_row_only
+            and selected_rows is None
+            and fp8_scale is None
+        ):
+            megamhc_mid = megamhc.try_forward(
+                attended,
+                hidden,
+                attn_pre,
+                attn_post,
+                attn_comb,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.ffn_norm.weight,
+                self.cfg.rms_norm_eps,
+                self.ffn_norm.eps,
+                self.cfg.hc_sinkhorn_iters,
+                self.cfg.hc_eps,
+            )
+        if megamhc_mid is not None:
+            hidden, ffn_input, ffn_pre, ffn_post, ffn_comb = megamhc_mid
+            ffn_meta_precomputed = True
+        elif try_fuse_attn:
             fused_mid = fused_attn_ar_mhc_post_norm(
                 attended, hidden, attn_post, attn_comb, attn_pre, self.ffn_norm.weight, self.ffn_norm.eps
             )
@@ -501,25 +785,13 @@ class DeepseekV41DecoderLayer(nn.Module):
                 attended = reduced.to(attended.dtype)
                 hidden = self._post(attended, hidden, attn_post, attn_comb, False)
                 ffn_input = self.ffn_norm(_collapse_hc(hidden, attn_pre))
-        elif full_window:
+        elif full_window or (can_shard_fused_norm and fp8_scale is None and not last_row_only and selected_rows is None):
             hidden, ffn_input = ops.deepseek_v41_mhc_post_norm(
                 attended, hidden, attn_post, attn_comb, attn_pre, self.ffn_norm.weight, self.ffn_norm.eps
             )
         else:
             hidden = self._post(attended, hidden, attn_post, attn_comb, state.shard is not None)
             collapsed = _collapse_hc(hidden, attn_pre)
-            can_fuse_norm_fp8 = (
-                state.shard is not None
-                and collapsed.ndim == 2
-                and collapsed.size(0) > 0
-                and collapsed.dtype == torch.bfloat16
-                and self.ffn_norm.weight.dtype == torch.bfloat16
-                and (collapsed.size(1) % 8) == 0
-                and collapsed.size(1) <= 32768
-                and hasattr(torch.ops.xllm_ops, "rms_norm_quant_fp8_static")
-            )
-            fp8_scale_fn = getattr(self.moe, "partitioned_prefill_fp8_scale", None) if can_fuse_norm_fp8 else None
-            fp8_scale = fp8_scale_fn(state.shard, hidden.device) if fp8_scale_fn is not None else None
             if fp8_scale is not None:
                 collapsed_c = collapsed if collapsed.is_contiguous() else collapsed.contiguous()
                 ffn_input = torch.empty_like(collapsed_c)
@@ -532,42 +804,43 @@ class DeepseekV41DecoderLayer(nn.Module):
                 ffn_input = self.ffn_norm(collapsed)
         ffn_meta_joined = True
         ffn_meta_join_ctx: tuple[object, object] | None = None
-        if (
-            self._mhc_meta_overlap
-            and self._use_fused_ar_mhc
-            and state.is_spec_verify
-            and state.shard is None
-            and hidden.device.type == "musa"
-        ):
-            main_stream = torch.musa.current_stream(hidden.device)
-            mhc_side, mhc_fork, mhc_join = mhc_meta_overlap_context(hidden.device)
-            if mhc_side != main_stream:
-                hidden_c = hidden.contiguous()
-                mhc_fork.record(main_stream)
-                mhc_side.wait_event(mhc_fork)
-                hidden_c.record_stream(mhc_side)
-                with torch.musa.stream(mhc_side):
-                    ffn_pre, ffn_post, ffn_comb = self._hc_metadata(
-                        hidden_c,
-                        self.hc_ffn_fn,
-                        self.hc_ffn_scale,
-                        self.hc_ffn_base,
-                        self.hc_ffn_bf16,
-                        partitioned=False,
-                        is_spec_verify=True,
-                        wmma_weight=self.hc_ffn_wmma if use_wmma else None,
-                    )
-                mhc_join.record(mhc_side)
-                ffn_meta_join_ctx = (main_stream, mhc_join)
-                ffn_meta_joined = False
-                hidden = hidden_c
-        if ffn_meta_join_ctx is None:
-            ffn_pre, ffn_post, ffn_comb = self._hc_metadata(
-                hidden, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.hc_ffn_bf16,
-                partitioned=state.shard is not None,
-                is_spec_verify=state.is_spec_verify,
-                wmma_weight=self.hc_ffn_wmma if use_wmma else None,
-            )
+        if not ffn_meta_precomputed:
+            if (
+                self._mhc_meta_overlap
+                and self._use_fused_ar_mhc
+                and state.is_spec_verify
+                and state.shard is None
+                and hidden.device.type == "musa"
+            ):
+                main_stream = torch.musa.current_stream(hidden.device)
+                mhc_side, mhc_fork, mhc_join = mhc_meta_overlap_context(hidden.device)
+                if mhc_side != main_stream:
+                    hidden_c = hidden.contiguous()
+                    mhc_fork.record(main_stream)
+                    mhc_side.wait_event(mhc_fork)
+                    hidden_c.record_stream(mhc_side)
+                    with torch.musa.stream(mhc_side):
+                        ffn_pre, ffn_post, ffn_comb = self._hc_metadata(
+                            hidden_c,
+                            self.hc_ffn_fn,
+                            self.hc_ffn_scale,
+                            self.hc_ffn_base,
+                            self.hc_ffn_bf16,
+                            partitioned=False,
+                            is_spec_verify=True,
+                            wmma_weight=self.hc_ffn_wmma if use_wmma else None,
+                        )
+                    mhc_join.record(mhc_side)
+                    ffn_meta_join_ctx = (main_stream, mhc_join)
+                    ffn_meta_joined = False
+                    hidden = hidden_c
+            if ffn_meta_join_ctx is None:
+                ffn_pre, ffn_post, ffn_comb = self._hc_metadata(
+                    hidden, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.hc_ffn_bf16,
+                    partitioned=state.shard is not None,
+                    is_spec_verify=state.is_spec_verify,
+                    wmma_weight=self.hc_ffn_wmma if use_wmma else None,
+                )
 
         def _join_ffn_meta() -> None:
             nonlocal ffn_meta_joined
@@ -605,18 +878,52 @@ class DeepseekV41DecoderLayer(nn.Module):
             if fused_tail is not None:
                 next_hidden, next_norm = fused_tail
                 return next_hidden, ffn_pre, next_norm
+        eff_full_window = full_window or (prepublished_source_kv is not None)
         routed = self.moe(
             ffn_input,
             input_ids,
             image_token_id,
             shard=state.shard,
             is_spec_verify=state.is_spec_verify,
-            full_prefill_window=full_window,
+            full_prefill_window=eff_full_window,
             local_fp8=ffn_local_fp8,
             local_fp8_scale=ffn_local_fp8_scale,
         )
         _join_ffn_meta()
-        if full_window and next_norm_spec is not None and not last_row_only and selected_rows is None:
+        if (
+            megamhc is not None
+            and next_mega_spec is not None
+            and not state.is_spec_verify
+            and not last_row_only
+            and selected_rows is None
+        ):
+            next_nw, next_eps, next_fn, next_sc, next_bs = next_mega_spec
+            megamhc_cross = megamhc.try_forward(
+                routed,
+                hidden,
+                ffn_pre,
+                ffn_post,
+                ffn_comb,
+                next_fn,
+                next_sc,
+                next_bs,
+                next_nw,
+                self.cfg.rms_norm_eps,
+                next_eps,
+                self.cfg.hc_sinkhorn_iters,
+                self.cfg.hc_eps,
+            )
+            if megamhc_cross is not None:
+                next_hidden, next_norm, next_pre, next_post, next_comb = megamhc_cross
+                if next_meta_out is not None:
+                    next_meta_out.append((next_pre, next_post, next_comb))
+                return next_hidden, ffn_pre, next_norm
+        if (
+            (eff_full_window or can_shard_fused_norm)
+            and next_norm_spec is not None
+            and not last_row_only
+            and selected_rows is None
+        ):
             next_hidden, next_norm = ops.deepseek_v41_mhc_post_norm(
                 routed, hidden, ffn_post, ffn_comb, ffn_pre, next_norm_spec[0], next_norm_spec[1]
             )
@@ -624,13 +931,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 _LOGGED_OVERLAP_MARKERS.add("MK_LATE_CROSS_LAYER_NORM")
                 logger.info(f"V41_PY_MK_LATE_CROSS_LAYER_NORM_ACTIVE rows={hidden.size(0)}")
             return next_hidden, ffn_pre, next_norm
-        return self._post(routed, hidden, ffn_post, ffn_comb, full_window or state.shard is not None), ffn_pre, None
+        return self._post(routed, hidden, ffn_post, ffn_comb, eff_full_window or state.shard is not None), ffn_pre, None
 
 
 class DeepseekV41Model(nn.Module):
     """The DSV4.1 decoder stack; the LM head lives in the causal-LM wrapper."""
 
     _replay_layer: int = -1
+    _ced_tail_source_kv: bool = False
 
     def __init__(
         self,
@@ -684,6 +992,7 @@ class DeepseekV41Model(nn.Module):
             if self._partition_end == end and cfg.window_size <= W4A8_PADDED_MAX_ROWS:
                 self._partition_end = self._replay_layer
         self._zerocopy_prefill_tail = device.type == "musa"
+        self._ced_tail_source_kv = device.type == "musa" and parse_bool_env("XLLM_DSV41_CED_TAIL_SOURCE_KV", True)
         self._mk_late_l39_last1 = True
         self._mk_late_cross_layer_norm = True
         self._capture_layer_set = frozenset(cfg.layers_to_capture)
@@ -736,11 +1045,20 @@ class DeepseekV41Model(nn.Module):
             if (positions.ndim != 1 or (positions.dtype == torch.int64 and positions.is_contiguous()))
             else positions.to(dtype=torch.int64).contiguous()
         )
+        min_part_rows = W4A8_PADDED_MAX_ROWS
+        if (
+            self._partition_end > 0
+            and self._replay_layer == self._partition_end
+            and hasattr(self.layers[0], "moe")
+            and hasattr(self.layers[0].moe, "_has_ragged_backend")
+            and self.layers[0].moe._has_ragged_backend(input_ids.numel(), embedding.device)
+        ):
+            min_part_rows = self.cfg.window_size
         if (
             self._partition_end > 0
             and not state.is_spec_verify
             and (len(state.query_lengths) == 1 or self._replay_layer == self._partition_end)
-            and W4A8_PADDED_MAX_ROWS < input_ids.numel() <= W4A8_RAGGED_MAX_ROWS
+            and min_part_rows < input_ids.numel() <= W4A8_RAGGED_MAX_ROWS
         ):
             shard = Dsv41PrefillShard(input_ids.numel(), self.cfg.tp_rank, self.cfg.tp_size)
             state = replace(state, shard=shard)
@@ -772,6 +1090,8 @@ class DeepseekV41Model(nn.Module):
             self.engram.prepare(input_ids, positions, state) if self.engram is not None and prepared is None else None
         )
         carried_norm: torch.Tensor | None = None
+        carried_attn_meta: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        tail_transitioned = False
         l39_orig_rows = 0
         l39_row_idx: torch.Tensor | None = None
         capture_set = getattr(self, "_capture_layer_set", None)
@@ -783,16 +1103,115 @@ class DeepseekV41Model(nn.Module):
         last_layer_idx = getattr(self, "_last_layer_idx", len(self.layers) - 1)
         mk_late_cross_layer_norm = getattr(self, "_mk_late_cross_layer_norm", False)
         mk_late_l39_last1 = getattr(self, "_mk_late_l39_last1", False)
+        ced_tail_source_kv = getattr(self, "_ced_tail_source_kv", False)
+        can_ced_tail_source = (
+            ced_tail_source_kv
+            and self._replay_layer > 0
+            and not state.is_spec_verify
+            and state.shard is not None
+            and len(full_state.query_lengths) == 1
+            and input_ids.numel() > self.cfg.window_size
+            and (self._replay_layer - 1) not in capture_set
+            and (self._replay_layer - 1) not in engram_set
+            and state.verify is None
+            and state.tree is None
+        )
+        if can_ced_tail_source:
+            src_layer = self.layers[self._replay_layer - 1]
+            can_ced_tail_source = (
+                type(src_layer) is DeepseekV41DecoderLayer
+                and src_layer.attention.owns_compressor
+                and src_layer.attention.compress_ratio == 1
+                and src_layer.attention.source_layer == self._replay_layer - 1
+            )
         builtin_forward_layer = DeepseekV41DecoderLayer._forward_layer
         try:
             for index, layer in enumerate(self.layers):
+                prepublished_source_kv: tuple[torch.Tensor, int, int] | None = None
                 if index == self._partition_end and index != self._replay_layer and state.shard is not None:
                     hidden = state.shard.gather(hidden)
                     carried_pre = state.shard.gather(carried_pre)
                     carried_norm = None
+                    carried_attn_meta = None
                     state = full_state
                     layer_ids = input_ids
-                if index == self._replay_layer:
+                if can_ced_tail_source and index == self._replay_layer - 1 and state.shard is not None:
+                    assert type(layer) is DeepseekV41DecoderLayer
+                    rope = rope_tables[int(layer.attention.compress_ratio > 0)]
+                    if carried_norm is not None:
+                        local_norm = carried_norm
+                    elif (
+                        layer._fast_prefill_post
+                        and self.cfg.hidden_size == 5120
+                        and 0 < hidden.size(0) <= 1024
+                    ):
+                        local_norm = ops.deepseek_v41_mhc_pre_norm(
+                            hidden, carried_pre, layer.input_norm.weight, layer.input_norm.eps
+                        )
+                    else:
+                        local_norm = layer.input_norm(_collapse_hc(hidden, carried_pre))
+                    cache_only = getattr(state, "cache_only_prefill", False)
+                    layer.attention.publish_source_kv_only(
+                        local_norm, layer_positions, rope, state, read_index=not cache_only
+                    )
+                    shard = state.shard
+                    window = self.cfg.window_size
+                    n_full = input_ids.numel()
+                    if cache_only:
+                        selected_full = getattr(full_state, "selected_token_idxes", None)
+                        if selected_full is not None and selected_full.numel() > 0:
+                            raise ValueError("DSV4.1 cache_only_prefill requires empty selected_token_idxes")
+                        tail_norm = shard.gather_tail(local_norm, window)
+                        tail_pos = layer_positions[-window:]
+                        layer.attention.commit_swa_tail_only(
+                            tail_norm, tail_pos, rope, state, full_state.context_lengths[0] - window
+                        )
+                        if "CACHE_ONLY_EARLY_EXIT_SRC" not in _LOGGED_OVERLAP_MARKERS:
+                            _LOGGED_OVERLAP_MARKERS.add("CACHE_ONLY_EARLY_EXIT_SRC")
+                            logger.info(
+                                f"V41_PY_CACHE_ONLY_EARLY_EXIT_SRC_ACTIVE rows={n_full} source_layer={index}"
+                            )
+                        empty_out = hidden.new_empty((0, self.cfg.hidden_size))
+                        if capture_set:
+                            empty_aux = hidden.new_empty(
+                                (0, self.cfg.hidden_size * len(self.cfg.layers_to_capture))
+                            )
+                            return empty_out, empty_aux
+                        return empty_out
+                    key_keep = min(n_full, 2 * window)
+                    orig_swa_floor = full_state.request_state[0].swa_floor
+                    key_start = full_state.context_lengths[0] - key_keep
+                    key_norm = shard.gather_tail(local_norm, key_keep)
+                    prepub_keys = layer.attention.compute_keys_only(
+                        key_norm, layer_positions[n_full - key_keep :], rope
+                    )
+                    hidden = shard.gather_tail(hidden, window)
+                    carried_pre = shard.gather_tail(carried_pre, window)
+                    carried_norm = key_norm[-window:].contiguous()
+                    carried_attn_meta = None
+                    state = state.prefill_tail(
+                        window,
+                        index_topk=self.cfg.index_topk,
+                        candidate_source_layer_id=self.cfg.candidate_source_layer_id,
+                        candidate_topk_blocks=self.cfg.candidate_topk_blocks,
+                        candidate_block_size=self.cfg.candidate_block_size,
+                    )
+                    layer_ids = state.select_tail(input_ids, full_state.query_lengths)
+                    tail_positions = state.select_tail(positions.reshape(-1), full_state.query_lengths)
+                    layer_positions = (
+                        tail_positions
+                        if (tail_positions.dtype == torch.int64 and tail_positions.is_contiguous())
+                        else tail_positions.to(dtype=torch.int64).contiguous()
+                    )
+                    prepublished_source_kv = (prepub_keys, key_start, orig_swa_floor)
+                    tail_transitioned = True
+                    if "CED_TAIL_SOURCE_KV" not in _LOGGED_OVERLAP_MARKERS:
+                        _LOGGED_OVERLAP_MARKERS.add("CED_TAIL_SOURCE_KV")
+                        logger.info(
+                            f"V41_PY_CED_TAIL_SOURCE_KV_ACTIVE layer={index} full_rows={n_full} "
+                            f"tail_rows={window} key_keep={key_keep}"
+                        )
+                if index == self._replay_layer and not tail_transitioned:
                     if (
                         getattr(state, "cache_only_prefill", False)
                         and not state.is_spec_verify
@@ -814,6 +1233,7 @@ class DeepseekV41Model(nn.Module):
                             return empty_out, empty_aux
                         return empty_out
                     carried_norm = None
+                    carried_attn_meta = None
                     shard = state.shard
                     state = state.prefill_tail(
                         self.cfg.window_size,
@@ -862,18 +1282,51 @@ class DeepseekV41Model(nn.Module):
                     injection = self.engram._injections[self.engram._layer_index[index]]
                     hidden = injection(hidden, prepared.rows[index], prepared.active)
                     carried_norm = None
+                    carried_attn_meta = None
                 elif self.engram is not None and engram_step is not None and index in engram_set:
                     inject = self.engram.inject if state.shard is None else self.engram.inject_partitioned
                     hidden = inject(index, hidden, engram_step)
                     carried_norm = None
+                    carried_attn_meta = None
                 next_norm_spec: tuple[torch.Tensor, float] | None = None
+                next_mega_spec: tuple[torch.Tensor, float, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+                next_idx = index + 1
+                next_is_transition = (
+                    (state.shard is not None and next_idx == self._partition_end)
+                    or (not tail_transitioned and next_idx == self._replay_layer)
+                )
+                next_is_ced_source = can_ced_tail_source and next_idx == self._replay_layer - 1 and state.shard is not None
                 if state.shard is None and (state.is_spec_verify or mk_late_cross_layer_norm):
                     if index < last_layer_idx:
-                        if (index + 1) not in engram_set:
-                            next_layer = self.layers[index + 1]
+                        if next_idx not in engram_set and not next_is_transition:
+                            next_layer = self.layers[next_idx]
                             next_norm_spec = (next_layer.input_norm.weight, next_layer.input_norm.eps)
+                            if (
+                                not state.is_spec_verify
+                                and type(next_layer) is DeepseekV41DecoderLayer
+                            ):
+                                next_mega_spec = (
+                                    next_layer.input_norm.weight,
+                                    next_layer.input_norm.eps,
+                                    next_layer.hc_attn_fn,
+                                    next_layer.hc_attn_scale,
+                                    next_layer.hc_attn_base,
+                                )
                     else:
                         next_norm_spec = (self.norm.weight, self.norm.eps)
+                elif state.shard is not None and not state.is_spec_verify and index < last_layer_idx:
+                    if next_idx not in engram_set and not next_is_transition:
+                        next_layer = self.layers[next_idx]
+                        if type(next_layer) is DeepseekV41DecoderLayer:
+                            next_norm_spec = (next_layer.input_norm.weight, next_layer.input_norm.eps)
+                            if not next_is_ced_source:
+                                next_mega_spec = (
+                                    next_layer.input_norm.weight,
+                                    next_layer.input_norm.eps,
+                                    next_layer.hc_attn_fn,
+                                    next_layer.hc_attn_scale,
+                                    next_layer.hc_attn_base,
+                                )
                 rope = rope_tables[int(layer.attention.compress_ratio > 0)]
                 l39_last1 = False
                 l39_multi = False
@@ -907,7 +1360,17 @@ class DeepseekV41Model(nn.Module):
                     type(layer) is DeepseekV41DecoderLayer
                     and getattr(forward_layer, "__func__", None) is builtin_forward_layer
                 )
-                forward_layer_kwargs = {"record_after_attn": True} if uses_builtin_layer_event else {}
+                next_meta_holder: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                forward_layer_kwargs: dict[str, object] = {}
+                if uses_builtin_layer_event:
+                    forward_layer_kwargs["record_after_attn"] = True
+                    if carried_attn_meta is not None:
+                        forward_layer_kwargs["precomputed_attn_meta"] = carried_attn_meta
+                    if next_mega_spec is not None:
+                        forward_layer_kwargs["next_mega_spec"] = next_mega_spec
+                        forward_layer_kwargs["next_meta_out"] = next_meta_holder
+                    if prepublished_source_kv is not None:
+                        forward_layer_kwargs["prepublished_source_kv"] = prepublished_source_kv
                 if l39_last1:
                     l39_orig_rows = hidden.size(0)
                     hidden, carried_pre, carried_norm = layer._forward_layer(
@@ -957,6 +1420,7 @@ class DeepseekV41Model(nn.Module):
                         next_norm_spec=next_norm_spec,
                         **forward_layer_kwargs,
                     )
+                carried_attn_meta = next_meta_holder[0] if next_meta_holder else None
                 if not uses_builtin_layer_event:
                     record_layer_event(index)
         finally:

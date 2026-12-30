@@ -751,8 +751,9 @@ class DeepseekV41AttentionSelectionMixin:
         candidate_tiles = []
         for start in range(0, selected_positions.numel(), tile_rows):
             rows = slice(start, start + tile_rows)
+            q_tile = index_query[rows]
             scores = score(
-                index_query[rows],
+                q_tile,
                 keys,
                 weights[rows],
                 selected_positions[rows],
@@ -767,7 +768,15 @@ class DeepseekV41AttentionSelectionMixin:
                         scores, visible[rows], self.cfg.candidate_topk_blocks, self.cfg.candidate_block_size
                     )
                 )
-            selected.append(ops.deepseek_v41_indexer_select(scores, visible[rows], self.cfg.index_topk, candidates))
+            # For Q<=64 on MUSA non-verify prefill, ops.deepseek_v41_indexer_score
+            # always runs Triton indexer_score whose outputs are BF16-rounded FP32,
+            # so the 1024-thread smem BF16 select kernel is bit-exact and ~7.8x faster.
+            select_fn = (
+                ops.deepseek_v41_indexer_select_bf16
+                if (not verify and q_tile.device.type == "musa" and q_tile.size(0) <= 64)
+                else ops.deepseek_v41_indexer_select
+            )
+            selected.append(select_fn(scores, visible[rows], self.cfg.index_topk, candidates))
         topk = selected[0] if len(selected) == 1 else torch.cat(selected, dim=0)
         if candidate_tiles:
             candidate_state.candidates = (
@@ -867,6 +876,8 @@ class DeepseekV41AttentionSelectionMixin:
         if query.size(1) != self.n_heads:
             sink = self.sink.narrow(0, self.cfg.tp_rank * 8, 8)
             library = self._verify_library
+        if query.device.type == "musa" and query.size(0) <= 65536:
+            return apply(query, keys, picks, sink, self.scale, library)
         output = [
             apply(q_tile, keys, picks_tile, sink, self.scale, library)
             for q_tile, picks_tile in zip(query.split(_MATE_QUERY_TILE), picks.split(_MATE_QUERY_TILE), strict=True)

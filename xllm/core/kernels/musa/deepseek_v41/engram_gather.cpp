@@ -27,6 +27,10 @@ SPDX-License-Identifier: Apache-2.0
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "core/kernels/musa/deepseek_v41/kernels.h"
 #include "torch_musa/csrc/core/MUSAStream.h"
@@ -263,166 +267,43 @@ void dequant_engram_layer_i32_range(const int32_t* hashes_i32,
   }
 }
 
-void dequant_engram_2layers_i32_into(const int32_t* hashes_i32,
-                                     int64_t q_rows,
-                                     int64_t local_heads,
-                                     const torch::Tensor& weight0,
-                                     const torch::Tensor& scales0,
-                                     int64_t row_start0,
-                                     const torch::Tensor& weight1,
-                                     const torch::Tensor& scales1,
-                                     int64_t row_start1,
-                                     uint16_t* dst0_u16,
-                                     uint16_t* dst1_u16) {
-  if (q_rows <= 64) {
-    prefetch_engram_layer_rows(hashes_i32,
-                               q_rows,
-                               /*layer_idx=*/0,
-                               local_heads,
-                               weight0,
-                               scales0,
-                               row_start0);
-    prefetch_engram_layer_rows(hashes_i32,
-                               q_rows,
-                               /*layer_idx=*/1,
-                               local_heads,
-                               weight1,
-                               scales1,
-                               row_start1);
-  }
-  const int64_t num_threads = std::min<int64_t>(8, q_rows / 128);
-  if (q_rows < 256 || num_threads <= 1) {
-    dequant_engram_layer_i32_range(hashes_i32,
-                                   /*q_begin=*/0,
-                                   q_rows,
-                                   /*layer_idx=*/0,
-                                   local_heads,
-                                   weight0,
-                                   scales0,
-                                   row_start0,
-                                   dst0_u16);
-    dequant_engram_layer_i32_range(hashes_i32,
-                                   /*q_begin=*/0,
-                                   q_rows,
-                                   /*layer_idx=*/1,
-                                   local_heads,
-                                   weight1,
-                                   scales1,
-                                   row_start1,
-                                   dst1_u16);
+void advise_engram_hugepage_once(const torch::Tensor& tensor) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  if (!tensor.defined() || !tensor.is_cpu()) {
     return;
   }
-  std::vector<std::thread> workers;
-  workers.reserve(static_cast<size_t>(num_threads - 1));
-  const int64_t chunk = (q_rows + num_threads - 1) / num_threads;
-  for (int64_t t = 1; t < num_threads; ++t) {
-    const int64_t q_begin = t * chunk;
-    if (q_begin >= q_rows) {
-      break;
-    }
-    const int64_t q_end = std::min(q_rows, q_begin + chunk);
-    workers.emplace_back([&, q_begin, q_end]() {
-      dequant_engram_layer_i32_range(hashes_i32,
-                                     q_begin,
-                                     q_end,
-                                     /*layer_idx=*/0,
-                                     local_heads,
-                                     weight0,
-                                     scales0,
-                                     row_start0,
-                                     dst0_u16);
-      dequant_engram_layer_i32_range(hashes_i32,
-                                     q_begin,
-                                     q_end,
-                                     /*layer_idx=*/1,
-                                     local_heads,
-                                     weight1,
-                                     scales1,
-                                     row_start1,
-                                     dst1_u16);
-    });
-  }
-  dequant_engram_layer_i32_range(hashes_i32,
-                                 /*q_begin=*/0,
-                                 std::min(q_rows, chunk),
-                                 /*layer_idx=*/0,
-                                 local_heads,
-                                 weight0,
-                                 scales0,
-                                 row_start0,
-                                 dst0_u16);
-  dequant_engram_layer_i32_range(hashes_i32,
-                                 /*q_begin=*/0,
-                                 std::min(q_rows, chunk),
-                                 /*layer_idx=*/1,
-                                 local_heads,
-                                 weight1,
-                                 scales1,
-                                 row_start1,
-                                 dst1_u16);
-  for (std::thread& worker : workers) {
-    worker.join();
-  }
-}
-
-void dequant_engram_single_layer_parallel(const int32_t* hashes_i32,
-                                          int64_t q_rows,
-                                          int64_t layer_idx,
-                                          int64_t local_heads,
-                                          const torch::Tensor& weight,
-                                          const torch::Tensor& scales,
-                                          int64_t row_start,
-                                          uint16_t* dst_u16) {
-  if (q_rows <= 64) {
-    prefetch_engram_layer_rows(
-        hashes_i32, q_rows, layer_idx, local_heads, weight, scales, row_start);
-  }
-  const int64_t num_threads = std::min<int64_t>(8, q_rows / 128);
-  if (q_rows < 256 || num_threads <= 1) {
-    dequant_engram_layer_i32_range(hashes_i32,
-                                   /*q_begin=*/0,
-                                   q_rows,
-                                   layer_idx,
-                                   local_heads,
-                                   weight,
-                                   scales,
-                                   row_start,
-                                   dst_u16);
+  const size_t nbytes = static_cast<size_t>(tensor.nbytes());
+  if (nbytes < (2u << 20)) {
     return;
   }
-  std::vector<std::thread> workers;
-  workers.reserve(static_cast<size_t>(num_threads - 1));
-  const int64_t chunk = (q_rows + num_threads - 1) / num_threads;
-  for (int64_t t = 1; t < num_threads; ++t) {
-    const int64_t q_begin = t * chunk;
-    if (q_begin >= q_rows) {
-      break;
+  const uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(tensor.data_ptr());
+  constexpr size_t kSlots = 16;
+  static std::array<std::atomic<uintptr_t>, kSlots> kSeen{};
+  for (size_t i = 0; i < kSlots; ++i) {
+    const uintptr_t cur = kSeen[i].load(std::memory_order_acquire);
+    if (cur == raw_ptr) {
+      return;
     }
-    const int64_t q_end = std::min(q_rows, q_begin + chunk);
-    workers.emplace_back([&, q_begin, q_end]() {
-      dequant_engram_layer_i32_range(hashes_i32,
-                                     q_begin,
-                                     q_end,
-                                     layer_idx,
-                                     local_heads,
-                                     weight,
-                                     scales,
-                                     row_start,
-                                     dst_u16);
-    });
+    if (cur == 0) {
+      uintptr_t expected = 0;
+      if (kSeen[i].compare_exchange_strong(
+              expected, raw_ptr, std::memory_order_acq_rel)) {
+        const long page_sz = ::sysconf(_SC_PAGESIZE);
+        const uintptr_t page =
+            (page_sz > 0) ? static_cast<uintptr_t>(page_sz) : uintptr_t{4096};
+        const uintptr_t aligned = raw_ptr & ~(page - 1);
+        const size_t len = nbytes + static_cast<size_t>(raw_ptr - aligned);
+        (void)::madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);
+        return;
+      }
+      if (expected == raw_ptr) {
+        return;
+      }
+    }
   }
-  dequant_engram_layer_i32_range(hashes_i32,
-                                 /*q_begin=*/0,
-                                 std::min(q_rows, chunk),
-                                 layer_idx,
-                                 local_heads,
-                                 weight,
-                                 scales,
-                                 row_start,
-                                 dst_u16);
-  for (std::thread& worker : workers) {
-    worker.join();
-  }
+#else
+  (void)tensor;
+#endif
 }
 
 class EngramSmallPool final {
@@ -521,6 +402,135 @@ class EngramSmallPool final {
   bool stop_ = false;
 };
 
+void dequant_engram_2layers_i32_into(const int32_t* hashes_i32,
+                                     int64_t q_rows,
+                                     int64_t local_heads,
+                                     const torch::Tensor& weight0,
+                                     const torch::Tensor& scales0,
+                                     int64_t row_start0,
+                                     const torch::Tensor& weight1,
+                                     const torch::Tensor& scales1,
+                                     int64_t row_start1,
+                                     uint16_t* dst0_u16,
+                                     uint16_t* dst1_u16) {
+  advise_engram_hugepage_once(weight0);
+  advise_engram_hugepage_once(scales0);
+  advise_engram_hugepage_once(weight1);
+  advise_engram_hugepage_once(scales1);
+  if (q_rows <= 64) {
+    prefetch_engram_layer_rows(hashes_i32,
+                               q_rows,
+                               /*layer_idx=*/0,
+                               local_heads,
+                               weight0,
+                               scales0,
+                               row_start0);
+    prefetch_engram_layer_rows(hashes_i32,
+                               q_rows,
+                               /*layer_idx=*/1,
+                               local_heads,
+                               weight1,
+                               scales1,
+                               row_start1);
+  }
+  const int64_t num_threads = std::min<int64_t>(8, q_rows / 128);
+  if (q_rows < 256 || num_threads <= 1) {
+    dequant_engram_layer_i32_range(hashes_i32,
+                                   /*q_begin=*/0,
+                                   q_rows,
+                                   /*layer_idx=*/0,
+                                   local_heads,
+                                   weight0,
+                                   scales0,
+                                   row_start0,
+                                   dst0_u16);
+    dequant_engram_layer_i32_range(hashes_i32,
+                                   /*q_begin=*/0,
+                                   q_rows,
+                                   /*layer_idx=*/1,
+                                   local_heads,
+                                   weight1,
+                                   scales1,
+                                   row_start1,
+                                   dst1_u16);
+    return;
+  }
+  const int64_t chunk = (q_rows + num_threads - 1) / num_threads;
+  EngramSmallPool::instance().run(
+      static_cast<int32_t>(num_threads), [&](int32_t slice_idx) {
+        const int64_t q_begin = static_cast<int64_t>(slice_idx) * chunk;
+        if (q_begin >= q_rows) {
+          return;
+        }
+        const int64_t q_end = std::min(q_rows, q_begin + chunk);
+        dequant_engram_layer_i32_range(hashes_i32,
+                                       q_begin,
+                                       q_end,
+                                       /*layer_idx=*/0,
+                                       local_heads,
+                                       weight0,
+                                       scales0,
+                                       row_start0,
+                                       dst0_u16);
+        dequant_engram_layer_i32_range(hashes_i32,
+                                       q_begin,
+                                       q_end,
+                                       /*layer_idx=*/1,
+                                       local_heads,
+                                       weight1,
+                                       scales1,
+                                       row_start1,
+                                       dst1_u16);
+      });
+}
+
+void dequant_engram_single_layer_parallel(const int32_t* hashes_i32,
+                                          int64_t q_rows,
+                                          int64_t layer_idx,
+                                          int64_t local_heads,
+                                          const torch::Tensor& weight,
+                                          const torch::Tensor& scales,
+                                          int64_t row_start,
+                                          uint16_t* dst_u16) {
+  advise_engram_hugepage_once(weight);
+  advise_engram_hugepage_once(scales);
+  if (q_rows <= 64) {
+    prefetch_engram_layer_rows(
+        hashes_i32, q_rows, layer_idx, local_heads, weight, scales, row_start);
+  }
+  const int64_t num_threads = std::min<int64_t>(8, q_rows / 128);
+  if (q_rows < 256 || num_threads <= 1) {
+    dequant_engram_layer_i32_range(hashes_i32,
+                                   /*q_begin=*/0,
+                                   q_rows,
+                                   layer_idx,
+                                   local_heads,
+                                   weight,
+                                   scales,
+                                   row_start,
+                                   dst_u16);
+    return;
+  }
+  const int64_t chunk = (q_rows + num_threads - 1) / num_threads;
+  EngramSmallPool::instance().run(
+      static_cast<int32_t>(num_threads), [&](int32_t slice_idx) {
+        const int64_t q_begin = static_cast<int64_t>(slice_idx) * chunk;
+        if (q_begin >= q_rows) {
+          return;
+        }
+        const int64_t q_end = std::min(q_rows, q_begin + chunk);
+        dequant_engram_layer_i32_range(hashes_i32,
+                                       q_begin,
+                                       q_end,
+                                       layer_idx,
+                                       local_heads,
+                                       weight,
+                                       scales,
+                                       row_start,
+                                       dst_u16);
+      });
+}
+
 void dequant_engram_1layer_decode_into(const int32_t* hashes_i32,
                                        int64_t q_rows,
                                        int64_t layer_idx,
@@ -530,6 +540,8 @@ void dequant_engram_1layer_decode_into(const int32_t* hashes_i32,
                                        int64_t row_start,
                                        uint16_t* dst_u16,
                                        bool enable_decode_parallel) {
+  advise_engram_hugepage_once(weight);
+  advise_engram_hugepage_once(scales);
   constexpr int64_t kDecodeParMinRows = 32;  // 2 * kDecodeParRowsPerThread
   constexpr int64_t kDecodeParMaxThreads = 8;
   constexpr int64_t kDecodeParRowsPerThread = 16;

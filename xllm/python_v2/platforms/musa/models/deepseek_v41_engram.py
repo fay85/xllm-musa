@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -28,6 +30,7 @@ from torch import nn
 from scripts.logger import logger
 from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_verify import Dsv41CacheRows, swa_cache_rows
 from xllm.python_v2.platforms.musa.models.base import lookup_state_tensor
+from xllm.python_v2.platforms.musa.models.deepseek_v41_config import parse_bool_env
 from xllm.python_v2.platforms.musa.ops import deepseek_v41_ops as ops
 from xllm.python_v2.platforms.musa.ops.distributed import communication
 from xllm.python_v2.platforms.musa.ops.distributed.communication import tp_all_gather
@@ -62,6 +65,38 @@ def _require_bytes(value: torch.Tensor, shape: tuple[int, ...], key: str) -> Non
         raise ValueError(f"Engram {key} must be contiguous CPU byte storage of shape {shape}")
 
 
+_LIBC_MADVISE: object | None = None
+_LIBC_MADVISE_INIT: bool = False
+
+
+def _clone_host_hugepage(src: torch.Tensor) -> torch.Tensor:
+    """Clone a large CPU table with pre-fault MADV_HUGEPAGE so Linux backs it with 2 MiB THP."""
+    global _LIBC_MADVISE, _LIBC_MADVISE_INIT
+    if src.device.type != "cpu" or src.nbytes < (2 << 20) or not sys.platform.startswith("linux"):
+        return src.clone()
+    dst = torch.empty(src.shape, dtype=src.dtype, device="cpu")
+    try:
+        if not _LIBC_MADVISE_INIT:
+            _LIBC_MADVISE_INIT = True
+            libc = ctypes.CDLL("libc.so.6")
+            fn = libc.madvise
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            _LIBC_MADVISE = fn
+        if _LIBC_MADVISE is not None:
+            page = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+            ptr = int(dst.data_ptr())
+            aligned = ptr & ~(page - 1)
+            rc = _LIBC_MADVISE(ctypes.c_void_p(aligned), int(dst.nbytes) + (ptr - aligned), 14)
+            if rc == 0 and "ENGRAM_THP_PREFAULT" not in _LOGGED_ENGRAM_MARKERS:
+                _LOGGED_ENGRAM_MARKERS.add("ENGRAM_THP_PREFAULT")
+                logger.info(f"V41_PY_ENGRAM_THP_PREFAULT_ACTIVE bytes={dst.nbytes}")
+    except Exception:
+        pass
+    dst.copy_(src)
+    return dst
+
+
 def _weight(state_dicts: Sequence[Mapping[str, torch.Tensor] | StateDict], key: str) -> torch.Tensor:
     tensor = lookup_state_tensor(state_dicts, key)
     if tensor is None:
@@ -90,6 +125,37 @@ class _EngramInjection(nn.Module):
         self.register_buffer("key_weight", key_weight, persistent=False)
         self.register_buffer("local_weight", None, persistent=False)
         self.register_buffer("local_scale", None, persistent=False)
+        self.register_buffer("_proj_fp8_t", None, persistent=False)
+        self.register_buffer("_proj_col_scale", None, persistent=False)
+
+    @torch.no_grad()
+    def enable_fp8_projection(self) -> None:
+        if (
+            self.projection is None
+            or self.projection.numel() == 0
+            or self.projection.device.type != "musa"
+            or self.projection.dtype != torch.bfloat16
+            or (self.projection.size(0) % 16) != 0
+            or (self.projection.size(1) % 16) != 0
+            or not (
+                hasattr(torch.ops, "xllm_ops")
+                and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+            )
+        ):
+            return
+        rows, width = self.projection.shape
+        q_rows = torch.empty((rows, width), dtype=torch.float8_e4m3fn, device=self.projection.device)
+        col_scale = torch.empty((1, rows), dtype=torch.float32, device=self.projection.device)
+        for s in range(0, rows, 4096):
+            e = min(rows, s + 4096)
+            wf = self.projection.narrow(0, s, e - s).float()
+            sc = (wf.abs().amax(dim=1, keepdim=True) / 448.0).clamp_min(1.0e-12)
+            q_rows.narrow(0, s, e - s).copy_((wf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+            col_scale.narrow(1, s, e - s).copy_(sc.t())
+        self._proj_fp8_t = q_rows.t()
+        self._proj_col_scale = col_scale.contiguous()
+        # Release BF16 projection after FP8 prepack to save ~314 MB/layer HBM.
+        self.projection = torch.empty(0, dtype=self.projection.dtype, device=self.projection.device)
 
     def forward(self, hidden: torch.Tensor, embedding: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
         if self.local_weight is not None and embedding.size(1) == self.local_weight.size(1):
@@ -103,10 +169,44 @@ class _EngramInjection(nn.Module):
                 kv = reduced
             else:
                 communication.tp_all_reduce(kv)
+        elif (
+            self._proj_fp8_t is not None
+            and self._proj_col_scale is not None
+            and embedding.device.type == "musa"
+            and embedding.dtype == torch.bfloat16
+            and embedding.size(0) > 0
+            and hasattr(torch.ops.xllm_ops, "deepseek_v41_mk_bf16_to_rowwise_fp8_pad16")
+        ):
+            m_rows = embedding.size(0)
+            xf, xs = ops.deepseek_v41_mk_bf16_to_rowwise_fp8_pad16(embedding.contiguous())
+            kv = torch._scaled_mm(
+                xf,
+                self._proj_fp8_t,
+                scale_a=xs,
+                scale_b=self._proj_col_scale,
+                out_dtype=torch.bfloat16,
+            )[:m_rows]
+            if "ENGRAM_FP8_PROJ" not in _LOGGED_ENGRAM_MARKERS:
+                _LOGGED_ENGRAM_MARKERS.add("ENGRAM_FP8_PROJ")
+                logger.info(f"V41_PY_ENGRAM_FP8_PROJ_ACTIVE rows={m_rows}")
         else:
             activation, *_ = ops.deepseek_v41_block32_qdq(embedding)
             kv = F.linear(activation, self.projection)
-        return ops.deepseek_v41_engram_gate(hidden, kv, self.query_weight, self.key_weight, active)
+        if hidden.size(0) <= _PROJECTION_ROWS:
+            return ops.deepseek_v41_engram_gate(hidden, kv, self.query_weight, self.key_weight, active)
+        out = torch.empty_like(hidden)
+        for off in range(0, hidden.size(0), _PROJECTION_ROWS):
+            n = min(hidden.size(0) - off, _PROJECTION_ROWS)
+            out.narrow(0, off, n).copy_(
+                ops.deepseek_v41_engram_gate(
+                    hidden.narrow(0, off, n),
+                    kv.narrow(0, off, n),
+                    self.query_weight,
+                    self.key_weight,
+                    active.narrow(0, off, n),
+                )
+            )
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,11 +363,15 @@ class DeepseekV41Engram(nn.Module):
             _require_bytes(scale, (rows, width // _BLOCK), prefix + "embed.scale")
             row_start, row_count = self._row_starts[index], self._row_sizes[index]
             # StateDict's bare from_blob views outlive neither its mmap nor
-            # load_model(). Own one rank's byte slice, in pageable host memory.
+            # load_model(). Own one rank's byte slice, in pageable host memory,
+            # advised with MADV_HUGEPAGE before first-touch so 12 GB/rank tables
+            # are backed by 2 MiB transparent hugepages immediately.
+            rows_src = table.narrow(0, row_start, row_count).view(torch.uint8)
+            scale_src = scale.narrow(0, row_start, row_count).view(torch.uint8)
             tables.append(
                 _HostTable(
-                    table.narrow(0, row_start, row_count).view(torch.uint8).clone(),
-                    scale.narrow(0, row_start, row_count).view(torch.uint8).clone(),
+                    _clone_host_hugepage(rows_src),
+                    _clone_host_hugepage(scale_src),
                     row_start,
                 )
             )
@@ -275,6 +379,8 @@ class DeepseekV41Engram(nn.Module):
             query_weight = self._load_norm(state_dicts, prefix + "q_weight")
             key_weight = self._load_norm(state_dicts, prefix + "k_weight")
             injection = _EngramInjection(projection=projection, query_weight=query_weight, key_weight=key_weight)
+            if self._device.type == "musa" and parse_bool_env("XLLM_DSV41_ENGRAM_FP8_PROJ", True):
+                injection.enable_fp8_projection()
             if self._shard_limit:
                 # All ranks need the full BF16 matrix for prefill. Verify uses
                 # only this rank's original FP8 columns and their block scales.
@@ -611,13 +717,17 @@ class DeepseekV41Engram(nn.Module):
         active = step.active[start : start + width]
         if active.numel() < width:
             active = F.pad(active, (0, width - active.numel()))
-        chunks = [
-            self._injections[index](residual, rows, mask)
-            for residual, rows, mask in zip(
-                hidden.split(_PROJECTION_ROWS), local.split(_PROJECTION_ROWS), active.split(_PROJECTION_ROWS), strict=True
+        injection = self._injections[index]
+        chunk_rows = 2048 if getattr(injection, "_proj_fp8_t", None) is not None else _PROJECTION_ROWS
+        if width <= chunk_rows:
+            return injection(hidden, local, active)
+        out = torch.empty_like(hidden)
+        for off in range(0, width, chunk_rows):
+            n = min(width - off, chunk_rows)
+            out.narrow(0, off, n).copy_(
+                injection(hidden.narrow(0, off, n), local.narrow(0, off, n), active.narrow(0, off, n))
             )
-        ]
-        return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        return out
 
     def inject(self, layer_id: int, hidden: torch.Tensor, step: DeepseekV41EngramStep) -> torch.Tensor:
         index = self._layer_index[layer_id]
