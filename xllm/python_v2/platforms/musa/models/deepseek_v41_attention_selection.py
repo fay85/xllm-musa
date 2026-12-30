@@ -474,7 +474,7 @@ class DeepseekV41AttentionSelectionMixin:
                     self.compressor_kv_gate_bf16 is not None
                     and hidden.device.type == "musa"
                     and hidden.dtype == torch.bfloat16
-                    and 0 < hidden.size(0) <= 256
+                    and 0 < hidden.size(0) <= 384
                 ):
                     projected = ops.deepseek_v4_gate_bf16_fp32(hidden, self.compressor_kv_gate_bf16, None, "gemm_ops")
                 else:
@@ -665,7 +665,7 @@ class DeepseekV41AttentionSelectionMixin:
         ):
             if 0 < rows <= 8 and width % 8 == 0:
                 return ops.deepseek_v41_index_projection(latent, weight, True)
-            if 8 < rows <= 256 and width % 32 == 0 and weight.size(0) % 16 == 0:
+            if 8 < rows <= 384 and width % 32 == 0 and weight.size(0) % 16 == 0:
                 return ops.deepseek_v41_index_projection(latent, weight, False)
         return self.index_wk(latent)
 

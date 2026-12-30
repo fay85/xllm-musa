@@ -87,10 +87,10 @@ def test_small_prefill_preserves_normalized_index_query(monkeypatch: pytest.Monk
     layer._skip_verify_qdq = True
     layer._project_query = lambda value, verify: value
     monkeypatch.setattr(ops, "deepseek_v41_block32_qdq", lambda value: (value.round(),))
-    normalized = torch.full((257, 32), 0.25)
-    query, index = layer._prepare_queries(normalized[:256], verify=False)
-    torch.testing.assert_close(query, normalized[:256].round())
-    torch.testing.assert_close(index, normalized[:256])
+    normalized = torch.full((385, 32), 0.25)
+    query, index = layer._prepare_queries(normalized[:384], verify=False)
+    torch.testing.assert_close(query, normalized[:384].round())
+    torch.testing.assert_close(index, normalized[:384])
     _, wide = layer._prepare_queries(normalized, verify=False)
     torch.testing.assert_close(wide, normalized.round())
     layer._skip_verify_qdq = False
@@ -1811,7 +1811,7 @@ def test_p1p_engram_injection_uses_custom_ar_when_available(monkeypatch: pytest.
     assert calls == ["custom"]
     assert out is reduced_out
 
-    for rows in (144, 256):
+    for rows in (144, 256, 384):
         boundary_raw = _FakeMusaTensor(torch.ones((rows, 20), dtype=torch.bfloat16))
         monkeypatch.setattr(engram.ops, "deepseek_v41_engram_projection", lambda *_, r=boundary_raw: r, raising=False)
         calls.clear()
@@ -1823,13 +1823,13 @@ def test_p1p_engram_injection_uses_custom_ar_when_available(monkeypatch: pytest.
         assert calls == ["custom"]
         assert boundary_out is reduced_out
 
-    wide_raw = _FakeMusaTensor(torch.ones((257, 20), dtype=torch.bfloat16))
+    wide_raw = _FakeMusaTensor(torch.ones((385, 20), dtype=torch.bfloat16))
     monkeypatch.setattr(engram.ops, "deepseek_v41_engram_projection", lambda *_: wide_raw, raising=False)
     calls.clear()
     wide_out = inj(
-        torch.zeros((257, 4, 4), dtype=torch.bfloat16),
-        torch.zeros((257, 8), dtype=torch.bfloat16),
-        torch.ones((257,), dtype=torch.bool),
+        torch.zeros((385, 4, 4), dtype=torch.bfloat16),
+        torch.zeros((385, 8), dtype=torch.bfloat16),
+        torch.ones((385,), dtype=torch.bool),
     )
     assert calls == ["mccl"]
     assert wide_out is wide_raw
@@ -2475,12 +2475,13 @@ def test_dsv41_rows_129_to_144_cap256_gates(monkeypatch: pytest.MonkeyPatch) -> 
     from xllm.python_v2.platforms.musa.models.deepseek_v41_moe import DeepseekV41MoE
     from xllm.python_v2.platforms.musa.models.speculative import deepseek_v41_dspark as dspark_mod
 
-    assert attn_mod._DECODE_MAX_ROWS == 256
-    assert dspark_mod._WCTX_LOCAL_CAP_LIMIT == 256
-    assert dspark_mod._wctx_bucket_rows(132, 256) == 160
-    assert dspark_mod._wctx_bucket_rows(144, 256) == 160
-    assert dspark_mod._wctx_bucket_rows(192, 256) == 192
-    assert dspark_mod._wctx_bucket_rows(256, 256) == 256
+    assert attn_mod._DECODE_MAX_ROWS == 384
+    assert dspark_mod._WCTX_LOCAL_CAP_LIMIT == 384
+    assert dspark_mod._wctx_bucket_rows(132, 384) == 160
+    assert dspark_mod._wctx_bucket_rows(144, 384) == 160
+    assert dspark_mod._wctx_bucket_rows(192, 384) == 192
+    assert dspark_mod._wctx_bucket_rows(256, 384) == 256
+    assert dspark_mod._wctx_bucket_rows(384, 384) == 384
 
     attn = DeepseekV41Attention.__new__(DeepseekV41Attention)
     attn._skip_verify_qdq = True
@@ -2490,11 +2491,11 @@ def test_dsv41_rows_129_to_144_cap256_gates(monkeypatch: pytest.MonkeyPatch) -> 
     attn._verify_output_weight = torch.zeros(1, 1)
     attn._verify_library = "fake.so"
     step = SimpleNamespace(is_spec_verify=True)
-    for rows in (128, 132, 144, 192, 256):
+    for rows in (128, 132, 144, 192, 256, 384):
         assert attn._use_tp8_projection(step, rows) is True
-    assert attn._use_tp8_projection(step, 257) is False
+    assert attn._use_tp8_projection(step, 385) is False
 
-    # F7: verify=False (no FP8 q_proj) exercises _skip_verify_qdq's <=256 gate;
+    # F7: verify=False (no FP8 q_proj) exercises _skip_verify_qdq's <=384 gate;
     # verify=True unconditionally sets skip_q=True and would be vacuous.
     qdq_calls: list[int] = []
 
@@ -2504,17 +2505,17 @@ def test_dsv41_rows_129_to_144_cap256_gates(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(attn_mod.ops, "deepseek_v41_block32_qdq", fake_qdq)
     monkeypatch.setattr(attn, "_project_query", lambda x, verify: x)
-    for rows in (144, 256):
+    for rows in (144, 256, 384):
         qdq_calls.clear()
         q_in = torch.zeros(rows, 8, dtype=torch.bfloat16)
         _, idx_in = attn._prepare_queries(q_in, verify=False)
         assert idx_in is q_in
         assert qdq_calls == [rows]
     qdq_calls.clear()
-    q_over = torch.zeros(257, 8, dtype=torch.bfloat16)
+    q_over = torch.zeros(385, 8, dtype=torch.bfloat16)
     _, idx_over = attn._prepare_queries(q_over, verify=False)
     assert idx_over is not q_over
-    assert qdq_calls == [257]
+    assert qdq_calls == [385]
 
     # F8: construct DeepseekV41MoE via __init__ (not __new__) to cover :218/:223.
     monkeypatch.delenv("XLLM_MUSA_CUSTOM_AR_MAX_BYTES", raising=False)

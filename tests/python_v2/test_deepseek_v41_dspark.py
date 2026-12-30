@@ -342,11 +342,11 @@ def test_p1f_write_context_kv_accepts_presliced_tp8_hidden(monkeypatch: pytest.M
     model._kv3_weight = object()
 
     def _fail_capture(*args: object, **kwargs: object) -> object:
-        raise AssertionError("presliced TP8 rows above 256 must use eager WCTX")
+        raise AssertionError("presliced TP8 rows above 384 must use eager WCTX")
 
     monkeypatch.setattr(model, "_capture_wctx_bucket", _fail_capture)
-    model.write_context_kv(_fake_hidden(257, k_loc), torch.arange(257), torch.arange(257), caches, None)
-    assert recorded[-1] == (257, k_loc)
+    model.write_context_kv(_fake_hidden(385, k_loc), torch.arange(385), torch.arange(385), caches, None)
+    assert recorded[-1] == (385, k_loc)
 
     # F9: positive graph-capture boundary assertions fail if _WCTX_LOCAL_CAP_LIMIT
     # reverts to 96 or _wctx_graph_max_rows reverts to 128.

@@ -775,10 +775,10 @@ void ProfileManager::warmup_decode_for_graph() {
     // Keep their combined page reservation within the startup allocator budget.
     constexpr int32_t kDefaultDsv41ContextLen = 500;
     constexpr int32_t kFallbackDsv41ContextLen = 16;
-    // Dual-layer contract: max supported graph batch is 32, while default
+    // Dual-layer contract: max supported graph batch is 64, while default
     // startup warmup remains 16 unless XLLM_DSV41_PRECAPTURE_DP1_BUCKETS opts
     // into larger batches.
-    constexpr int32_t kMaxGraphBatch = 32;
+    constexpr int32_t kMaxGraphBatch = 64;
     const int32_t verify_width =
         decode_graph_warmup_config_.num_speculative_tokens + 1;
     // run_graph_decode_request uses lengths context_len + (request % 2), so

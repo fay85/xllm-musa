@@ -154,11 +154,9 @@ bool DSparkWorkerImpl::can_request_tree_proposal(
       // profile_manager.cpp DSV4.1 Q6 startup warmup requires
       // allow_tree_proposal=true so Draft pre-captures tree=1 graphs and
       // Target enters grouped dsv41_tree_verify Q6 capture.
-      // Maximum admitted batch is 32 (default startup warmup stays 16).
-      // Downstream DSV4.1 attention/MoE kernels currently cap some fast paths
-      // at <=128 rows (b=21->22 cliff), deferred to a follow-up after !1461.
+      // Maximum admitted batch is 64 (default startup warmup stays 16).
       input.input_params.meta.num_sequences <= 0 ||
-      input.input_params.meta.num_sequences > 32 ||
+      input.input_params.meta.num_sequences > 64 ||
       !input.json_object_states.empty() ||
       has_tree_incompatible_sampling(input.sampling_params)) {
     return false;

@@ -57,7 +57,8 @@ _BLOCK_SCALE = 32
 _DRAFT_GRAPH_TABLE_COLS = 1280
 _DRAFT_GRAPH_LONG_TABLE_COLS = 1280
 _DRAFT_GRAPH_MAX_BATCH = 64
-_WCTX_LOCAL_CAP_LIMIT = 256
+_WCTX_LOCAL_CAP_LIMIT = 384
+_DRAFT_PAD_TO_CAPTURED_BUCKET = parse_bool_env("XLLM_DSV41_DRAFT_PAD_TO_CAPTURED_BUCKET", True)
 _LOGGED_DRAFT_MARKERS: set[str] = set()
 
 
@@ -72,14 +73,18 @@ def _parse_float_env(name: str, default: float) -> float:
 
 
 def _wctx_startup_precapture_buckets(max_rows: int) -> tuple[int, ...]:
-    base = (12, 24, 48, 64, 96)
+    base: tuple[int, ...] = (12, 24, 48, 64, 96)
     raw = os.getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", "")
     if raw:
+        max_bucket = 0
         for part in raw.split(","):
             part = part.strip()
-            if part.isdigit() and int(part) > 16:
-                base = (12, 24, 48, 64, 96, 128, 160, 192)
-                break
+            if part.isdigit():
+                max_bucket = max(max_bucket, int(part))
+        if max_bucket > 32:
+            base = (12, 24, 48, 64, 96, 128, 160, 192, 256, 320, 384)
+        elif max_bucket > 16:
+            base = (12, 24, 48, 64, 96, 128, 160, 192)
     return tuple(b for b in base if b <= max_rows)
 
 
@@ -601,7 +606,7 @@ class _DraftLayer(nn.Module):
             if fused_ffn is not None:
                 return fused_ffn[0], ffn_pre, fused_ffn[1]
         _join_ffn_meta()
-        routed = self.moe(ffn_in, input_ids)
+        routed = self.moe(ffn_in, input_ids, is_spec_verify=True)
         return ops.deepseek_v4_hc_post(routed, hidden, ffn_post, ffn_comb, None), ffn_pre, None
 
 
@@ -661,8 +666,34 @@ class _DraftTreeGraphEntry:
     table_stage: torch.Tensor | None = None
 
 
+def _snap_draft_capture_batch(batch: int) -> int:
+    if batch <= 16:
+        return batch
+    raw = os.getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS", "")
+    configured: list[int] = []
+    for part in raw.replace("\t", ",").replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            val = int(part, 10)
+        except ValueError:
+            break
+        if 1 <= val <= _DRAFT_GRAPH_MAX_BATCH:
+            configured.append(val)
+    schedule = (
+        tuple(sorted(set(configured)))
+        if configured
+        else (*range(1, 17), 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64)
+    )
+    for bucket in schedule:
+        if bucket >= batch:
+            return bucket
+    return min(_DRAFT_GRAPH_MAX_BATCH, ((batch + 3) // 4) * 4)
+
+
 def _wctx_bucket_rows(rows: int, max_rows: int) -> int:
-    for bucket in (6, 12, 24, 48, 64, 96, 128, 160, 192, 256):
+    for bucket in (6, 12, 24, 48, 64, 96, 128, 160, 192, 256, 320, 384):
         if rows <= bucket:
             return min(bucket, max_rows)
     return max_rows
@@ -728,7 +759,7 @@ class DeepseekV41DsparkModel(nn.Module):
         self._w5t_tp8_wctx = device.type == "musa" and cfg.tp_size == 8
         self._w5u_wmma_wctx = device.type == "musa"
         self._wctx_graph_enabled = device.type == "musa" and enable_wctx_graph
-        self._wctx_graph_max_rows = 256
+        self._wctx_graph_max_rows = 384
         self._w6t_fast_wctx_stage = device.type == "musa"
         self._original_attn_qdq = True
 
@@ -909,7 +940,7 @@ class DeepseekV41DsparkModel(nn.Module):
             if self._w5t_tp8_wctx
             and self._main_proj_shard is not None
             and layer_synchronizer is None
-            and target_hidden.size(0) <= 384
+            and target_hidden.size(0) <= 512
             else -1
         )
         if (
@@ -1003,7 +1034,7 @@ class DeepseekV41DsparkModel(nn.Module):
                     entry.slots[rows:].fill_(-1)
             entry.graph.replay()
             return entry.output[:rows]
-        if layer_synchronizer is None and (self._w5t_tp8_wctx or self._w6s_fast_wctx) and rows <= 384:
+        if layer_synchronizer is None and (self._w5t_tp8_wctx or self._w6s_fast_wctx) and rows <= 512:
             return self._run_fast_wctx(target_hidden, positions, slots, swa_caches)
         projected = self.main_norm(self.main_projection(_qdq(target_hidden)))
         rope = self._rope()
@@ -1358,6 +1389,35 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
             _reduce_argmax(prev_buf, step_k)
         return out_ids
 
+    def _replay_padded_tree_graph(
+        self,
+        padded_key: tuple[int, int, bool],
+        padded_entry: _DraftTreeGraphEntry,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        metadata: DsparkSwaMetadata,
+    ) -> torch.Tensor:
+        batch = metadata.block_table.size(0)
+        bucket_batch = padded_key[0]
+        pad_reqs = bucket_batch - batch
+        qw = metadata.query_width
+        self._tree_graphs.move_to_end(padded_key)
+        padded_entry.tokens.narrow(0, 0, batch * qw).copy_(input_ids)
+        padded_entry.tokens.narrow(0, batch * qw, pad_reqs * qw).zero_()
+        padded_entry.positions.narrow(0, 0, batch * qw).copy_(positions)
+        pad_pos = torch.arange(qw, dtype=positions.dtype, device=positions.device).repeat(pad_reqs)
+        padded_entry.positions.narrow(0, batch * qw, pad_reqs * qw).copy_(pad_pos)
+        self._copy_graph_ring_table(
+            padded_entry.table.narrow(0, 0, batch),
+            metadata.block_table,
+            padded_entry.table_stage.narrow(0, 0, batch) if padded_entry.table_stage is not None else None,
+        )
+        padded_entry.table.narrow(0, batch, pad_reqs).zero_()
+        padded_entry.previous_contexts.narrow(0, 0, batch).copy_(metadata.previous_contexts)
+        padded_entry.previous_contexts.narrow(0, batch, pad_reqs).zero_()
+        padded_entry.graph.replay()
+        return padded_entry.tree_out.narrow(0, 0, batch)
+
     def forward_tree_2b(
         self,
         input_ids: torch.Tensor,
@@ -1387,33 +1447,69 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
         key = (batch, table_cols, is_tree)
         entry = self._tree_graphs.get(key)
         caches_match = entry is not None and _caches_match(entry.caches, metadata.caches)
+        if (
+            (entry is None or not caches_match)
+            and not metadata.is_graph_warmup
+            and batch > 16
+            and _DRAFT_PAD_TO_CAPTURED_BUCKET
+        ):
+            padded_key: tuple[int, int, bool] | None = None
+            padded_entry: _DraftTreeGraphEntry | None = None
+            for cand_key, cand_entry in self._tree_graphs.items():
+                cand_b, cand_cols, cand_tree = cand_key
+                if (
+                    batch < cand_b <= _DRAFT_GRAPH_MAX_BATCH
+                    and cand_cols == table_cols
+                    and cand_tree == is_tree
+                    and _caches_match(cand_entry.caches, metadata.caches)
+                    and (padded_key is None or cand_b < padded_key[0])
+                ):
+                    padded_key = cand_key
+                    padded_entry = cand_entry
+            if padded_key is not None and padded_entry is not None:
+                return self._replay_padded_tree_graph(padded_key, padded_entry, input_ids, positions, metadata)
         if entry is None or not caches_match:
             import xllm_runtime
 
-            if entry is not None:
-                _sync_graph_entry(self.device, entry.stream)
-                entry.graph.reset()
-                del self._tree_graphs[key]
-            tok_buf = torch.empty((batch * metadata.query_width,), dtype=torch.int64, device=input_ids.device)
-            pos_buf = torch.empty((batch * metadata.query_width,), dtype=torch.int64, device=positions.device)
-            tbl_buf = torch.empty((batch, table_cols), dtype=torch.int64, device=metadata.block_table.device)
-            ctx_buf = torch.empty((batch,), dtype=torch.int64, device=metadata.previous_contexts.device)
-            tok_buf.copy_(input_ids)
-            pos_buf.copy_(positions)
+            cap_batch = (
+                _snap_draft_capture_batch(batch)
+                if (not metadata.is_graph_warmup and batch > 16 and _DRAFT_PAD_TO_CAPTURED_BUCKET)
+                else batch
+            )
+            cap_key = (cap_batch, table_cols, is_tree)
+            existing_cap = self._tree_graphs.get(cap_key)
+            if existing_cap is not None:
+                _sync_graph_entry(self.device, existing_cap.stream)
+                existing_cap.graph.reset()
+                del self._tree_graphs[cap_key]
+            qw = metadata.query_width
+            tok_buf = torch.zeros((cap_batch * qw,), dtype=torch.int64, device=input_ids.device)
+            pos_buf = torch.zeros((cap_batch * qw,), dtype=torch.int64, device=positions.device)
+            tbl_buf = torch.zeros((cap_batch, table_cols), dtype=torch.int64, device=metadata.block_table.device)
+            ctx_buf = torch.zeros((cap_batch,), dtype=torch.int64, device=metadata.previous_contexts.device)
+            tok_buf.narrow(0, 0, batch * qw).copy_(input_ids)
+            pos_buf.narrow(0, 0, batch * qw).copy_(positions)
+            if cap_batch > batch:
+                pad_pos = torch.arange(qw, dtype=positions.dtype, device=positions.device).repeat(cap_batch - batch)
+                pos_buf.narrow(0, batch * qw, (cap_batch - batch) * qw).copy_(pad_pos)
             tbl_stage = (
-                torch.empty((batch, table_cols), dtype=metadata.block_table.dtype, device=metadata.block_table.device)
+                torch.empty((cap_batch, table_cols), dtype=metadata.block_table.dtype, device=metadata.block_table.device)
                 if metadata.block_table.dtype != tbl_buf.dtype
                 else None
             )
-            self._copy_graph_ring_table(tbl_buf, metadata.block_table, tbl_stage)
-            ctx_buf.copy_(metadata.previous_contexts)
+            self._copy_graph_ring_table(
+                tbl_buf.narrow(0, 0, batch),
+                metadata.block_table,
+                tbl_stage.narrow(0, 0, batch) if tbl_stage is not None else None,
+            )
+            ctx_buf.narrow(0, 0, batch).copy_(metadata.previous_contexts)
             static_meta = DsparkSwaMetadata(
-                metadata.caches, tbl_buf, ctx_buf, metadata.query_width, is_tree, not is_tree
+                metadata.caches, tbl_buf, ctx_buf, qw, is_tree, not is_tree
             )
 
             def _body() -> torch.Tensor:
                 hidden = self.model(tok_buf, pos_buf, static_meta, allow_fused=True)
-                anchors = tok_buf.view(batch, metadata.query_width).select(1, 0)
+                anchors = tok_buf.view(cap_batch, qw).select(1, 0)
                 return (
                     self.propose_tree_2b_fused(hidden, anchors)
                     if is_tree
@@ -1450,12 +1546,12 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
                 tok_buf, pos_buf, tbl_buf, ctx_buf, metadata.caches, graph, cap_stream, tree_out, tbl_stage
             )
             logger.info(
-                f"V41_PY_DRAFT_TREE_GRAPH_CAPTURED batch={batch} table_cols={table_cols} "
+                f"V41_PY_DRAFT_TREE_GRAPH_CAPTURED batch={cap_batch} real_batch={batch} table_cols={table_cols} "
                 f"raw_cols={raw_cols} tree={int(is_tree)}"
             )
-            self._tree_graphs[key] = entry
+            self._tree_graphs[cap_key] = entry
             entry.graph.replay()
-            return entry.tree_out
+            return entry.tree_out.narrow(0, 0, batch) if cap_batch > batch else entry.tree_out
 
         self._tree_graphs.move_to_end(key)
         entry.tokens.copy_(input_ids)

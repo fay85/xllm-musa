@@ -1219,7 +1219,7 @@ void PyCausalLM::dsv41_b4q6_moe_ep_ipc_sum(torch::Tensor& tensor) {
   CHECK_EQ(tensor.scalar_type(), torch::kFloat32);
   CHECK_EQ(tensor.dim(), 2);
   CHECK_GE(tensor.size(0), 1);
-  CHECK_LE(tensor.size(0), 160);
+  CHECK_LE(tensor.size(0), 384);
   CHECK_EQ(tensor.size(1), model_args_.hidden_size());
   const std::optional<torch::Tensor> reduced =
       dsv41_allreduce_tp_custom(tp_group_, tensor);
@@ -1237,7 +1237,7 @@ torch::Tensor PyCausalLM::dsv41_b4q6_indexer_ipc_gather(torch::Tensor& picks) {
   CHECK_EQ(picks.scalar_type(), torch::kInt32);
   CHECK_EQ(picks.dim(), 2);
   CHECK_GE(picks.size(0), 1);
-  CHECK_LE(picks.size(0), 32);
+  CHECK_LE(picks.size(0), 64);
   const std::optional<torch::Tensor> gathered =
       dsv41_allgather_custom(tp_group_, picks);
   CHECK(gathered.has_value()) << "Fixed B4/Q6 indexer gather requires TP8 IPC";

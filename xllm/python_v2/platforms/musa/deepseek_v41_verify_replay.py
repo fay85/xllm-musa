@@ -50,15 +50,36 @@ if TYPE_CHECKING:
 _EP_IPC_CALLS: ContextVar[int | None] = ContextVar("b4q6_ep_ipc_calls", default=None)
 _STARTUP_CAPTURE = ContextVar("dsv41_q6_startup_capture", default=False)
 _QUERY_WIDTH = 6
-# Dual-layer contract: max supported graph batch is 32, while default startup
+# Dual-layer contract: max supported graph batch is 64, while default startup
 # warmup stays 16 unless XLLM_DSV41_PRECAPTURE_DP1_BUCKETS opts higher.
-# Downstream attention/MoE fast paths allow up to 256 rows (b=32 / 192 rows);
-# note two narrower sub-limits:
+# Downstream attention/MoE/Engram/DSpark fast paths support up to 384 rows
+# (b=64 / 384 verify rows, 320 draft rows); note narrower sub-limits:
 # - w4a8.cu kMaxRoutes=1024 caps decode_ragged_prep_atomic_kernel at rows=170
-#   for topk=6 (b=28); b=29..32 take chunked w9z_decode_ragged_prep_kernel.
-# - Fused AR+mHC slot_limit=min(2 MiB, max_bytes/16) caps hidden=5120 bf16 at
-#   204 rows (default 32 MiB), 102 rows (16 MiB), or 51 rows (8 MiB).
-_MAX_BATCH = 32
+#   for topk=6 (b=28); higher batches take chunked w9z_decode_ragged_prep_kernel.
+# - AOT SQMMA dense kernels remain guarded at <=256 rows and fall back cleanly
+#   to FP8 dense / F.linear above 256 rows.
+_MAX_BATCH = 64
+_Q6_PAD_TO_CAPTURED_BUCKET = os.getenv("XLLM_DSV41_Q6_PAD_TO_CAPTURED_BUCKET", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+_DEFAULT_HIGH_CONC_BUCKETS: tuple[int, ...] = (
+    *range(1, 17),
+    20,
+    24,
+    28,
+    32,
+    36,
+    40,
+    44,
+    48,
+    52,
+    56,
+    60,
+    64,
+)
 _CLEAN_UNIFIED_CAPACITIES: tuple[int, ...] = (
     512,
     3072,
@@ -913,6 +934,121 @@ def _select_target_capacity(
     return None
 
 
+def _select_padded_captured_bucket(
+    entries: dict[GraphKey, LiveVerifyGraph],
+    real_batch: int,
+    max_context: int,
+    min_columns: int,
+    page_tokens: int,
+) -> tuple[int, int] | None:
+    """Find the smallest already-captured larger batch bucket covering the step."""
+    target_cap = _select_target_capacity(max_context, min_columns, page_tokens)
+    if target_cap is None:
+        return None
+    best_exact_cap: int | None = None
+    best_any: tuple[int, int] | None = None
+    for cand_batch, cand_cap in entries:
+        if not (real_batch < cand_batch <= _MAX_BATCH):
+            continue
+        if cand_cap == target_cap:
+            if best_exact_cap is None or cand_batch < best_exact_cap:
+                best_exact_cap = cand_batch
+            continue
+        cols = (cand_cap + page_tokens - 1) // page_tokens
+        if max_context <= cand_cap and min_columns <= cols:
+            if best_any is None or (cand_batch, cand_cap) < best_any:
+                best_any = (cand_batch, cand_cap)
+    if best_exact_cap is not None:
+        return best_exact_cap, target_cap
+    return best_any
+
+
+def _snap_capture_batch(real_batch: int) -> int:
+    if real_batch <= 16:
+        return real_batch
+    configured = _parse_bucket_ints(os.getenv("XLLM_DSV41_PRECAPTURE_DP1_BUCKETS"), _MAX_BATCH)
+    schedule = configured if configured else _DEFAULT_HIGH_CONC_BUCKETS
+    for bucket in schedule:
+        if bucket >= real_batch:
+            return bucket
+    return min(_MAX_BATCH, ((real_batch + 3) // 4) * 4)
+
+
+def _pad_q6_replay_inputs(
+    tokens: torch.Tensor,
+    positions: torch.Tensor,
+    state: DeepseekV41AttentionStep,
+    real_batch: int,
+    bucket_batch: int,
+) -> tuple[torch.Tensor, torch.Tensor, DeepseekV41AttentionStep]:
+    """Pad tail requests onto reserved padding block 0 so real KV/SWA/Engram slots stay untouched."""
+    pad_reqs = bucket_batch - real_batch
+    pad_toks = pad_reqs * _QUERY_WIDTH
+    padded_tokens = torch.cat((tokens, tokens.new_zeros((pad_toks,))), dim=0)
+    pad_pos_unit = torch.arange(_QUERY_WIDTH, dtype=positions.dtype, device=positions.device)
+    padded_positions = torch.cat((positions, pad_pos_unit.repeat(pad_reqs)), dim=0)
+    padded_swa = torch.cat(
+        (state.swa_table, state.swa_table.new_zeros((pad_reqs, state.swa_table.size(1)))),
+        dim=0,
+    )
+    padded_comp = {
+        ratio: torch.cat((table, table.new_zeros((pad_reqs, table.size(1)))), dim=0)
+        for ratio, table in state.compressed_tables.items()
+    }
+    lb_ids = state.engram_lookback_token_ids
+    lb_pos = state.engram_lookback_positions
+    if lb_ids is not None:
+        lb_ids = torch.cat((lb_ids, lb_ids.new_zeros((pad_reqs, lb_ids.size(1)))), dim=0)
+    if lb_pos is not None:
+        lb_pos = torch.cat((lb_pos, lb_pos.new_zeros((pad_reqs,))), dim=0)
+    assert state.tree is not None
+    padded_tree = Dsv41TreeVerify(
+        tuple(state.tree.journal.request_ids) + tuple(f"__pad_{idx}__" for idx in range(pad_reqs)),
+        padded_positions,
+        tuple(state.tree.starts) + (0,) * pad_reqs,
+        (_QUERY_WIDTH,) * bucket_batch,
+    )
+    padded_state = replace(
+        state,
+        swa_table=padded_swa,
+        compressed_tables=padded_comp,
+        query_lengths=(_QUERY_WIDTH,) * bucket_batch,
+        context_lengths=tuple(state.context_lengths) + (_QUERY_WIDTH,) * pad_reqs,
+        tree=padded_tree,
+        engram_lookback_token_ids=lb_ids,
+        engram_lookback_positions=lb_pos,
+    )
+    return padded_tokens, padded_positions, padded_state
+
+
+def _slice_graph_output(output: GraphOutput, real_rows: int) -> GraphOutput:
+    if isinstance(output, V2ModelOutput):
+        return V2ModelOutput(
+            hidden_states=output.hidden_states.narrow(0, 0, real_rows),
+            aux_hidden_states=(
+                output.aux_hidden_states.narrow(0, 0, real_rows)
+                if output.aux_hidden_states is not None
+                else None
+            ),
+            precomputed_greedy_tokens=(
+                output.precomputed_greedy_tokens.narrow(0, 0, real_rows)
+                if output.precomputed_greedy_tokens is not None
+                else None
+            ),
+            precomputed_local_logits=(
+                output.precomputed_local_logits.narrow(0, 0, real_rows)
+                if output.precomputed_local_logits is not None
+                else None
+            ),
+        )
+    if isinstance(output, tuple):
+        return tuple(
+            item.narrow(0, 0, real_rows) if isinstance(item, torch.Tensor) else item
+            for item in output
+        )
+    return output.narrow(0, 0, real_rows)
+
+
 def _capture_bucket(
     model: DeepseekV41ForCausalLM,
     graphs: Dsv41Q6Graphs,
@@ -1149,21 +1285,38 @@ def try_live_graph(
                 caller=caller,
             )
             captured_engrams[cap] = staged_engram
-    capacity = _select_captured_capacity(graphs.entries, batch, max_context, min_columns, page_tokens)
+    real_batch = batch
+    exec_batch = real_batch
+    exec_tokens = tokens
+    exec_positions = positions
+    exec_state = state
+    capacity = _select_captured_capacity(graphs.entries, real_batch, max_context, min_columns, page_tokens)
+    if capacity is None and not startup and real_batch > 16 and _Q6_PAD_TO_CAPTURED_BUCKET:
+        padded_hit = _select_padded_captured_bucket(
+            graphs.entries, real_batch, max_context, min_columns, page_tokens
+        )
+        if padded_hit is not None:
+            exec_batch, capacity = padded_hit
     if capacity is None and not startup:
         lazy_cap = _select_target_capacity(max_context, min_columns, page_tokens)
         if lazy_cap is not None:
+            if real_batch > 16 and _Q6_PAD_TO_CAPTURED_BUCKET:
+                exec_batch = _snap_capture_batch(real_batch)
+            if exec_batch > real_batch:
+                exec_tokens, exec_positions, exec_state = _pad_q6_replay_inputs(
+                    tokens, positions, state, real_batch, exec_batch
+                )
             caller = torch.musa.current_stream()
-            tables = {0: state.swa_table, **state.compressed_tables}
+            tables = {0: exec_state.swa_table, **exec_state.compressed_tables}
             lazy_cols = (lazy_cap + page_tokens - 1) // page_tokens
             _, staged_engram = _capture_bucket(
                 model,
                 graphs,
-                tokens,
-                positions,
-                state,
+                exec_tokens,
+                exec_positions,
+                exec_state,
                 tables,
-                batch,
+                exec_batch,
                 lazy_cap,
                 lazy_cols,
                 stage_engram_in_journal=False,
@@ -1173,7 +1326,11 @@ def try_live_graph(
             capacity = lazy_cap
     if capacity is None:
         return None
-    key: GraphKey = (batch, capacity)
+    if exec_batch > real_batch and exec_state is state:
+        exec_tokens, exec_positions, exec_state = _pad_q6_replay_inputs(
+            tokens, positions, state, real_batch, exec_batch
+        )
+    key: GraphKey = (exec_batch, capacity)
     entry = graphs.entries.get(key)
     if entry is None:
         return None
@@ -1199,12 +1356,12 @@ def try_live_graph(
         ):
             prepared_replay = async_start_fn(
                 model,
-                tokens,
+                exec_tokens,
                 entry.tokens,
-                positions,
+                exec_positions,
                 entry.positions,
                 entry.captured_step,
-                state,
+                exec_state,
                 getattr(entry, "last_table_cols", None),
                 stage_in_journal=False,
                 fuse_branch_a_history=getattr(entry, "swa_branch_a_fused", False),
@@ -1216,12 +1373,12 @@ def try_live_graph(
             prepared_replay = (
                 replay_prepare_fn(
                     model,
-                    tokens,
+                    exec_tokens,
                     entry.tokens,
-                    positions,
+                    exec_positions,
                     entry.positions,
                     entry.captured_step,
-                    state,
+                    exec_state,
                     getattr(entry, "last_table_cols", None),
                     stage_in_journal=False,
                     fuse_branch_a_history=getattr(entry, "swa_branch_a_fused", False),
@@ -1232,13 +1389,13 @@ def try_live_graph(
         if prepared_replay is not None:
             staged_engram, entry.last_table_cols, engram_branch_a_fused = prepared_replay
         else:
-            entry.tokens.copy_(tokens)
-            entry.positions.copy_(positions)
+            entry.tokens.copy_(exec_tokens)
+            entry.positions.copy_(exec_positions)
             entry.last_table_cols = _refresh_tables(
-                entry.captured_step, state, getattr(entry, "last_table_cols", None)
+                entry.captured_step, exec_state, getattr(entry, "last_table_cols", None)
             )
             fresh, staged_engram = PreparedEngram._prepare_with_history(
-                model, tokens, positions, state, stage_in_journal=False
+                model, exec_tokens, exec_positions, exec_state, stage_in_journal=False
             )
             entry.engram._update(fresh)
             engram_branch_a_fused = False
@@ -1255,15 +1412,20 @@ def try_live_graph(
         raise
     if async_engram_pending:
         entry.engram.replay_prepare_async_finish(model)
+    real_rows = real_batch * _QUERY_WIDTH
+    result_output = _slice_graph_output(entry.output, real_rows) if exec_batch > real_batch else entry.output
     entry_local_logits = getattr(entry, "local_logits", None)
     if entry_local_logits is not None and hasattr(model, "_last_graph_local_logits"):
-        if isinstance(entry.output, V2ModelOutput):
-            out_hidden = entry.output.hidden_states
-        elif isinstance(entry.output, tuple):
-            out_hidden = entry.output[0]
+        if isinstance(result_output, V2ModelOutput):
+            out_hidden = result_output.hidden_states
+        elif isinstance(result_output, tuple):
+            out_hidden = result_output[0]
         else:
-            out_hidden = entry.output
-        model._last_graph_local_logits = (out_hidden.data_ptr(), entry_local_logits)
+            out_hidden = result_output
+        sliced_local_logits = (
+            entry_local_logits.narrow(0, 0, real_rows) if exec_batch > real_batch else entry_local_logits
+        )
+        model._last_graph_local_logits = (out_hidden.data_ptr(), sliced_local_logits)
     elif hasattr(model, "_last_graph_local_logits"):
         model._last_graph_local_logits = None
     model.model._pending_unified_commit = UnifiedGraphCommitState(
@@ -1291,10 +1453,11 @@ def try_live_graph(
         logger.info(
             f"DSV41_LIVE_Q6 {label=} parity=2 hits={entry.replays} "
             f"submit_ms={(time.perf_counter() - started) * 1000:.3f} "
-            f"depth=None reserved_bytes={torch.musa.memory_reserved()} {batch=} {capacity=} mixed=False "
+            f"depth=None reserved_bytes={torch.musa.memory_reserved()} batch={exec_batch} "
+            f"real_batch={real_batch} {capacity=} mixed=False "
             f"greedy={int(graphs.graph_greedy_head)} "
             f"swa_fused={int(getattr(entry, 'swa_branch_a_fused', False))} "
             f"comp_fused={int(getattr(entry, 'compressed_branch_a_fused', False))} "
             f"eng_fused={int(engram_branch_a_fused)}"
         )
-    return entry.output
+    return result_output

@@ -1029,6 +1029,7 @@ __global__ void swa_verify_read_kernel(const c10::BFloat16* cache,
 }
 
 constexpr int32_t kMaxBatchedDecodeReqs = 64;
+constexpr int32_t kMaxPackedTreeViews = kMaxBatchedDecodeReqs * 2;
 constexpr int32_t kVerifyThreads = 128;
 constexpr int32_t kKeyThreads = 16;
 constexpr int32_t kKeysPerBlock = kVerifyThreads / kKeyThreads;
@@ -1541,7 +1542,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> swa_verify_read_impl(
   CHECK_LE(queries, 6);
   if (packed_tree) {
     CHECK_EQ(queries, 6);
-    CHECK_LE(num_reqs, kMaxBatchedDecodeReqs / 2);
+    CHECK_LE(num_reqs, kMaxBatchedDecodeReqs);
   }
   CHECK_LE(queries, cache.size(1));
   CHECK_EQ(current_kv.size(1), cache.size(2));
@@ -1699,9 +1700,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> swa_verify_read_impl(
 }
 
 auto select_verify_reader(size_t view_count) {
-  return view_count <= kSmallViewCapacity
-             ? swa_verify_read_impl<kSmallViewCapacity>
-             : swa_verify_read_impl<kMaxBatchedDecodeReqs>;
+  if (view_count <= kSmallViewCapacity) {
+    return swa_verify_read_impl<kSmallViewCapacity>;
+  }
+  if (view_count <= kMaxBatchedDecodeReqs) {
+    return swa_verify_read_impl<kMaxBatchedDecodeReqs>;
+  }
+  return swa_verify_read_impl<kMaxPackedTreeViews>;
 }
 
 }  // namespace
@@ -1779,7 +1784,7 @@ torch::Tensor deepseek_v41_swa_verify_refresh_tree(
         positions.scalar_type() == torch::kInt64);
   const int64_t num_reqs = table.size(0);
   CHECK_GT(num_reqs, 0);
-  CHECK_LE(num_reqs, kMaxBatchedDecodeReqs / 2);
+  CHECK_LE(num_reqs, kMaxBatchedDecodeReqs);
   constexpr int64_t kQueries = 6;
   CHECK_EQ(current_kv.size(0), num_reqs * kQueries);
   CHECK_EQ(current_kv.size(1), cache.size(2));
@@ -1880,7 +1885,7 @@ deepseek_v41_swa_verify_read_tree_paged(
   const int64_t num_reqs = swa_table.size(0);
   const int64_t width = swa_cache.size(2);
   CHECK_GT(num_reqs, 0);
-  CHECK_LE(num_reqs, kMaxBatchedDecodeReqs / 2);
+  CHECK_LE(num_reqs, kMaxBatchedDecodeReqs);
   CHECK_EQ(current_kv.size(0), num_reqs * kQueries);
   CHECK_EQ(current_kv.size(1), width);
   CHECK_EQ(positions.numel(), num_reqs * kQueries);
@@ -2332,7 +2337,7 @@ torch::Tensor deepseek_v41_swa_prefill_sparse_picks(
 
 namespace {
 
-constexpr int32_t kW9pMaxLateReqs = 32;
+constexpr int32_t kW9pMaxLateReqs = 64;
 
 struct W9pPackedLateMeta {
   int64_t t_start[kW9pMaxLateReqs];

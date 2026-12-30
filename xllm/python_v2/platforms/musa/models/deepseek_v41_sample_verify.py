@@ -38,8 +38,8 @@ from xllm.python_v2.platforms.musa.ops.distributed import communication as distr
 
 _SAMPLING_MODE_GREEDY = 0
 _MAX_SVG_ENTRIES = 64
-_MAX_SVG_BATCH = 32
-_SVG_BATCH_BUCKETS: tuple[int, ...] = (1, 4, 8, 16, 32)
+_MAX_SVG_BATCH = 64
+_SVG_BATCH_BUCKETS: tuple[int, ...] = (1, 4, 8, 16, 32, 48, 64)
 _SVG_QUERY_WIDTH = 6
 _MAX_SMALL_TOP_K = 256
 _MAX_GATHERED_TOP_K = 2048
@@ -500,7 +500,7 @@ class _SampleVerifyGraphCache:
             )
             packed_2d = entry.packed_local
         elif (
-            4 <= num_rows <= 256
+            4 <= num_rows <= 384
             and k_pad <= 64
             and local_logits.size(1) <= 16384
             and local_logits.size(1) > k_pad

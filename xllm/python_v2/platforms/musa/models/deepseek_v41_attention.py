@@ -71,7 +71,7 @@ if TYPE_CHECKING:
 _MATE_QUERY_TILE = 512
 _SCORE_TILE_BYTES = 32 * 1024 * 1024
 _PREFILL_MAX_ROWS = 16384
-_DECODE_MAX_ROWS = 256
+_DECODE_MAX_ROWS = 384
 _LOGGED_ATTN_MARKERS: set[str] = set()
 
 
@@ -523,7 +523,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             )
             self.index_weights_proj = nn.Linear(hidden, cfg.index_n_heads, bias=False, dtype=dtype, device=device)
             self._index_head_gemv = True
-            self._index_head_wmma_limit = 256
+            self._index_head_wmma_limit = 384
             self._use_paged_sqmma_decode = True
             self._paged_idx_offsets: dict[tuple[int, torch.device], torch.Tensor] = {}
         if self.owns_compressor:
@@ -778,7 +778,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         if state.is_spec_verify:
             return (
                 self._skip_verify_qdq
-                and 0 < rows <= 256
+                and 0 < rows <= 384
                 and self.n_heads == 64
                 and self.n_groups == 8
                 and self._verify_output_weight is not None
@@ -804,7 +804,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         query = self._project_query(projected_input, verify=verify)
         # The native indexer skips block32 quantization based on the local
         # row count, including small prefill shards. Attention still uses QDQ.
-        if self._skip_verify_qdq and normalized.size(0) <= 256:
+        if self._skip_verify_qdq and normalized.size(0) <= 384:
             return query, normalized
         return query, projected_input
 
@@ -1203,7 +1203,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         if (
             state.tree is not None
             and (capacity is not None or state.tree.batches)
-            and (not self.owns_indexer or state.tree.num_requests <= 32)
+            and (not self.owns_indexer or state.tree.num_requests <= 64)
             and cache.swa.shape[1] >= 6
             and (
                 not self.compress_ratio
@@ -1219,7 +1219,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
                 result = self._attend_unified_graph_tree(query, key, positions, cache, state, capacity)
                 if self.layer_id + 1 == len(state.caches):
                     state.tree.packed = None
-            elif len(state.tree.requests) <= 32:
+            elif len(state.tree.requests) <= 64:
                 if self.owns_indexer:
                     self._prepare_packed_selection(hidden, query_input, positions, rope_table, cache, state)
                 result = self._attend_packed_tree(query, key, positions, cache, state)
@@ -1260,7 +1260,7 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             and not state.is_spec_verify
             and state.tree is None
             and state.verify is None
-            and 2 <= len(segments) <= 32
+            and 2 <= len(segments) <= 64
             and 0 < hidden.size(0) <= _PREFILL_MAX_ROWS
             and state.swa_table.size(1) * cache.swa.size(1) >= self.cfg.window_size
             and hasattr(torch.ops.xllm_ops, "deepseek_v41_swa_packed_late_read")

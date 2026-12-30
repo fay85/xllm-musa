@@ -1094,6 +1094,25 @@ void SchedulerPolicy::schedule_prefill_from_queue(
         // Apply the rank limit before CP and checkpoint alignment.
         remaining = std::min(remaining, group_remaining);
       }
+      if (has_packed_prefill_cap && batch_mode_.enable_chunked_prefill &&
+          (!state.running_sequences.empty() || allocated_seqs > 0)) {
+        static const bool kAvoidPackedPrefillSplit = []() {
+          const char* e = std::getenv("XLLM_VLM_PACKED_PREFILL_NO_SPLIT");
+          return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        }();
+        const size_t seq_need_tokens =
+            prefill_sequence->num_need_compute_tokens();
+        // Avoid stuffing a partial prefix sliver of a subsequent request into
+        // leftover slack of an already-populated packed prefill batch (which
+        // breaks single-request CED tail-source KV and cascades 1-token splits
+        // across every remaining request in the wave).
+        if (kAvoidPackedPrefillSplit && seq_need_tokens > remaining &&
+            (!state.enable_prefix_cache || remaining < 2048)) {
+          can_schedule = false;
+          budget_exhausted = true;
+          break;
+        }
+      }
       size_t num_tokens =
           compute_prefill_tokens(prefill_sequence.get(), remaining, state);
       if (!batch_mode_.enable_chunked_prefill && num_tokens > group_remaining) {
