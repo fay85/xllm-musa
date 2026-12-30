@@ -412,6 +412,47 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
   return true;
 }
 
+inline torch::Tensor try_compact_target_embeddings(
+    const torch::Tensor& accepted_embeddings,
+    const std::vector<int32_t>& accepted_lens,
+    bool retain_replay_span) {
+  const int32_t num_ids = static_cast<int32_t>(accepted_lens.size());
+  if (num_ids <= 1 || accepted_embeddings.dim() != 3 ||
+      accepted_embeddings.device().type() != torch::kPrivateUse1) {
+    return {};
+  }
+  const int32_t token_width =
+      static_cast<int32_t>(accepted_embeddings.size(/*dim=*/1));
+  std::vector<int64_t> keep_rows;
+  keep_rows.reserve(static_cast<size_t>(num_ids) *
+                    (retain_replay_span ? token_width : 1));
+  for (int32_t i = 0; i < num_ids; ++i) {
+    const int64_t row_offset = static_cast<int64_t>(i) * token_width;
+    const int32_t accepted_len = accepted_lens[static_cast<size_t>(i)];
+    if (retain_replay_span) {
+      for (int32_t j = 0; j < accepted_len; ++j) {
+        keep_rows.push_back(row_offset + j);
+      }
+    } else {
+      keep_rows.push_back(row_offset + (accepted_len - 1));
+    }
+  }
+  if (keep_rows.empty()) {
+    return {};
+  }
+  const auto idx_opts =
+      torch::dtype(torch::kInt64).device(accepted_embeddings.device());
+  torch::Tensor keep_idx_dev;
+  if (!try_stage_int64_vector(keep_rows, idx_opts, keep_idx_dev)) {
+    keep_idx_dev =
+        make_pinned_cpu_tensor(keep_rows).to(idx_opts, /*non_blocking=*/true);
+  }
+  const torch::Tensor flat_emb = accepted_embeddings.contiguous().view(
+      {static_cast<int64_t>(num_ids) * token_width,
+       accepted_embeddings.size(2)});
+  return flat_emb.index_select(/*dim=*/0, keep_idx_dev);
+}
+
 class ForwardInputPinRing final {
  public:
   torch::Tensor try_acquire(uint64_t payload_size) {

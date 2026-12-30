@@ -200,6 +200,13 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void apply_prefill_pcp_draft(const PrefillPcpPlan& plan,
                                const PcpHiddenLayout& target_hidden_layout,
                                ForwardInput& prefill_input) const;
+  void assign_draft_extend_indices(SamplingParameters& sampling,
+                                   bool graph,
+                                   int32_t num_sequences,
+                                   int32_t prefix_width,
+                                   int32_t num_query_tokens,
+                                   const std::vector<int32_t>& selected,
+                                   const torch::TensorOptions& idx_options);
 
  protected:
   // Rejection sampling produces accepted state on the compute stream.  Keep
@@ -229,12 +236,10 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // when impl_ is unavailable.
   int32_t embedding_size_ = 0;
 
-#if defined(USE_MUSA)
   using DraftArangeKey =
       std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
   std::map<DraftArangeKey, std::pair<torch::Tensor, torch::Tensor>>
       draft_arange_cache_;
-#endif
 
 #if defined(USE_NPU)
   torch::Tensor graph_token_ids_;

@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "triton_npu/torch_api/triton_ops_api.h"
 #elif defined(USE_MUSA)
+#include "core/framework/model/musa_pinned_staging.h"
 #include "core/kernels/musa/gdn_ops.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/sampling.h"
@@ -2429,6 +2430,83 @@ bool gather_rows_by_ptr(const torch::Tensor& row_ptrs,
   (void)row_bytes;
   return false;
 #endif
+}
+
+torch::Tensor concat_row_slices(const std::vector<torch::Tensor>& slices) {
+  if (slices.empty()) {
+    return {};
+  }
+  if (slices.size() == 1 && slices.front().is_contiguous()) {
+    return slices.front();
+  }
+#if defined(USE_MUSA)
+  const auto& first = slices.front();
+  bool can_gather = first.defined() &&
+                    first.device().type() == torch::kPrivateUse1 &&
+                    first.dim() == 2 && first.size(1) > 0;
+  const int64_t hidden = can_gather ? first.size(1) : 0;
+  const int64_t elem_size =
+      can_gather ? static_cast<int64_t>(first.element_size()) : 0;
+  const int64_t row_bytes = can_gather ? hidden * elem_size : 0;
+  can_gather = can_gather && row_bytes > 0;
+  const auto device = can_gather ? first.device() : torch::Device(torch::kCPU);
+  const auto dtype = can_gather ? first.scalar_type() : torch::kBFloat16;
+  int64_t total_rows = 0;
+  if (can_gather) {
+    for (const auto& slice : slices) {
+      if (!slice.defined() || slice.device() != device ||
+          slice.scalar_type() != dtype || slice.dim() != 2 ||
+          slice.size(1) != hidden || slice.stride(1) != 1 ||
+          (slice.stride(0) != 0 && !slice.is_contiguous())) {
+        can_gather = false;
+        break;
+      }
+      total_rows += slice.size(0);
+    }
+  }
+  if (can_gather && total_rows > 0) {
+    std::vector<int64_t> row_ptrs;
+    row_ptrs.reserve(static_cast<size_t>(total_rows));
+    for (const auto& slice : slices) {
+      const int64_t rows = slice.size(0);
+      if (rows <= 0) {
+        continue;
+      }
+      const auto* base = static_cast<const char*>(slice.data_ptr());
+      const int64_t row_stride_bytes = slice.stride(0) * elem_size;
+      if (row_stride_bytes == 0) {
+        row_ptrs.insert(row_ptrs.end(), rows, reinterpret_cast<int64_t>(base));
+      } else {
+        for (int64_t r = 0; r < rows; ++r) {
+          row_ptrs.push_back(
+              reinterpret_cast<int64_t>(base + r * row_stride_bytes));
+        }
+      }
+    }
+    const c10::Device guarded_dev(
+        c10::DeviceType::PrivateUse1,
+        musa_pinned_staging::resolve_musa_device_index(device));
+    c10::OptionalDeviceGuard device_guard(guarded_dev);
+    torch::Tensor row_ptrs_dev;
+    const auto ptr_opts = torch::dtype(torch::kInt64).device(guarded_dev);
+    if (musa_pinned_staging::try_stage_int64_vector(
+            row_ptrs, ptr_opts, row_ptrs_dev)) {
+      torch::Tensor out = torch::empty({total_rows, hidden},
+                                       first.options().device(guarded_dev));
+      musa::musa_gather_rows_by_ptr(row_ptrs_dev, out, row_bytes);
+      const c10::Stream gather_stream =
+          c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1)
+              ->getStream(guarded_dev);
+      for (const auto& slice : slices) {
+        if (slice.size(0) > 0) {
+          slice.record_stream(gather_stream);
+        }
+      }
+      return out;
+    }
+  }
+#endif
+  return slices.size() == 1 ? slices.front().contiguous() : torch::cat(slices);
 }
 
 }  // namespace xllm::kernel

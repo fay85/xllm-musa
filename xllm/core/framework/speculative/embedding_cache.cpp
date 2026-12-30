@@ -29,6 +29,39 @@ limitations under the License.
 
 namespace xllm {
 
+namespace {
+#if defined(USE_MUSA)
+bool supports_batched_compact_embeddings(const torch::Tensor& embeddings,
+                                         int32_t num_ids) {
+  return num_ids > 1 && embeddings.dim() == 3 &&
+         embeddings.device().type() == torch::kPrivateUse1;
+}
+
+torch::Tensor try_compact_embeddings(const torch::Tensor& accepted_embeddings,
+                                     const std::vector<int32_t>& accepted_lens,
+                                     bool retain_replay_span) {
+  return musa_pinned_staging::try_compact_target_embeddings(
+      accepted_embeddings, accepted_lens, retain_replay_span);
+}
+#else
+bool supports_batched_compact_embeddings(const torch::Tensor& embeddings,
+                                         int32_t num_ids) {
+  (void)embeddings;
+  (void)num_ids;
+  return false;
+}
+
+torch::Tensor try_compact_embeddings(const torch::Tensor& accepted_embeddings,
+                                     const std::vector<int32_t>& accepted_lens,
+                                     bool retain_replay_span) {
+  (void)accepted_embeddings;
+  (void)accepted_lens;
+  (void)retain_replay_span;
+  return {};
+}
+#endif
+}  // namespace
+
 EmbeddingCache::EmbeddingCache(int32_t total_nums, bool retain_replay_span)
     : retain_replay_span_(retain_replay_span) {
   CHECK_GT(total_nums, 0) << "No embeddings to allocate";
@@ -178,19 +211,7 @@ void EmbeddingCache::write_target_context(
   const int32_t num_ids = static_cast<int32_t>(ids.size());
   const int32_t token_width =
       static_cast<int32_t>(accepted_tokens_cpu.size(/*dim=*/1));
-  std::vector<int32_t> accepted_lens(static_cast<size_t>(num_ids), 0);
-  std::vector<int32_t> last_token_ids(static_cast<size_t>(num_ids), -1);
-#if defined(USE_MUSA)
-  const bool compact_gather =
-      num_ids > 1 && accepted_embeddings.dim() == 3 &&
-      accepted_embeddings.device().type() == torch::kPrivateUse1;
-  std::vector<int64_t> keep_rows;
-  if (compact_gather) {
-    keep_rows.reserve(static_cast<size_t>(num_ids) *
-                      (retain_replay_span_ ? token_width : 1));
-  }
-#endif
-  for (int32_t i = 0; i < num_ids; ++i) {
+  const auto parse_accepted = [&](int32_t i) -> std::pair<int32_t, int32_t> {
     int32_t accepted_len = 0;
     int32_t last_token_id = -1;
     const int64_t row_offset = static_cast<int64_t>(i) * token_width;
@@ -206,41 +227,13 @@ void EmbeddingCache::write_target_context(
     }
     CHECK_GT(accepted_len, 0)
         << "each sequence must have at least one accepted target token";
-    accepted_lens[static_cast<size_t>(i)] = accepted_len;
-    last_token_ids[static_cast<size_t>(i)] = last_token_id;
-#if defined(USE_MUSA)
-    if (compact_gather) {
-      if (retain_replay_span_) {
-        for (int32_t j = 0; j < accepted_len; ++j) {
-          keep_rows.push_back(row_offset + j);
-        }
-      } else {
-        keep_rows.push_back(row_offset + (accepted_len - 1));
-      }
-    }
-#endif
-  }
-#if defined(USE_MUSA)
-  torch::Tensor detached_compact;
+    return {accepted_len, last_token_id};
+  };
   int64_t compact_offset = 0;
-  if (compact_gather && !keep_rows.empty()) {
-    const auto idx_opts =
-        torch::dtype(torch::kInt64).device(accepted_embeddings.device());
-    torch::Tensor keep_idx_dev;
-    if (!musa_pinned_staging::try_stage_int64_vector(
-            keep_rows, idx_opts, keep_idx_dev)) {
-      keep_idx_dev =
-          make_pinned_cpu_tensor(keep_rows).to(idx_opts, /*non_blocking=*/true);
-    }
-    const torch::Tensor flat_emb = accepted_embeddings.contiguous().view(
-        {static_cast<int64_t>(num_ids) * token_width,
-         accepted_embeddings.size(2)});
-    detached_compact = flat_emb.index_select(/*dim=*/0, keep_idx_dev);
-  }
-#endif
-  for (int32_t i = 0; i < num_ids; ++i) {
-    const int32_t accepted_len = accepted_lens[static_cast<size_t>(i)];
-    const int32_t last_token_id = last_token_ids[static_cast<size_t>(i)];
+  const auto write_state = [&](int32_t i,
+                               int32_t accepted_len,
+                               int32_t last_token_id,
+                               const torch::Tensor& detached_compact) {
     const int64_t row_offset = static_cast<int64_t>(i) * token_width;
     const int32_t last_idx = accepted_len - 1;
     DecodeState state;
@@ -254,7 +247,6 @@ void EmbeddingCache::write_target_context(
       state.replay_token_ids.assign(
           accepted_tokens_data + row_offset,
           accepted_tokens_data + row_offset + accepted_len);
-#if defined(USE_MUSA)
       if (detached_compact.defined()) {
         state.replay_embeddings =
             detached_compact.narrow(/*dim=*/0, compact_offset, accepted_len);
@@ -264,27 +256,40 @@ void EmbeddingCache::write_target_context(
             accepted_embeddings.select(/*dim=*/0, i)
                 .narrow(0, 0, accepted_len));
       }
-#else
-      state.replay_embeddings = clone_contiguous_detached_tensor(
-          accepted_embeddings.select(/*dim=*/0, i).narrow(0, 0, accepted_len));
-#endif
       state.embedding = state.replay_embeddings.select(0, last_idx);
+    } else if (detached_compact.defined()) {
+      state.embedding = detached_compact.select(/*dim=*/0, i);
     } else {
-#if defined(USE_MUSA)
-      if (detached_compact.defined()) {
-        state.embedding = detached_compact.select(/*dim=*/0, i);
-      } else {
-        state.embedding = clone_contiguous_detached_tensor(
-            accepted_embeddings.select(/*dim=*/0, i)
-                .select(/*dim=*/0, last_idx));
-      }
-#else
       state.embedding = clone_contiguous_detached_tensor(
           accepted_embeddings.select(/*dim=*/0, i).select(/*dim=*/0, last_idx));
-#endif
     }
     DecodeState& tail = mutable_tail(ids[i]);
     tail = std::move(state);
+  };
+
+  if (!supports_batched_compact_embeddings(accepted_embeddings, num_ids)) {
+    const torch::Tensor no_compact;
+    for (int32_t i = 0; i < num_ids; ++i) {
+      const auto [accepted_len, last_token_id] = parse_accepted(i);
+      write_state(i, accepted_len, last_token_id, no_compact);
+    }
+    return;
+  }
+
+  std::vector<int32_t> accepted_lens(static_cast<size_t>(num_ids), 0);
+  std::vector<int32_t> last_token_ids(static_cast<size_t>(num_ids), -1);
+  for (int32_t i = 0; i < num_ids; ++i) {
+    const auto [accepted_len, last_token_id] = parse_accepted(i);
+    accepted_lens[static_cast<size_t>(i)] = accepted_len;
+    last_token_ids[static_cast<size_t>(i)] = last_token_id;
+  }
+  const torch::Tensor detached_compact = try_compact_embeddings(
+      accepted_embeddings, accepted_lens, retain_replay_span_);
+  for (int32_t i = 0; i < num_ids; ++i) {
+    write_state(i,
+                accepted_lens[static_cast<size_t>(i)],
+                last_token_ids[static_cast<size_t>(i)],
+                detached_compact);
   }
 }
 

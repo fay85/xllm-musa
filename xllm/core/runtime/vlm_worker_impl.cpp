@@ -588,17 +588,21 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     input.input_params.multimodal.encoder_embedding_dim =
         embedding_dim(context_.get_model_args()).value_or(0);
   }
+  const auto is_unconstrained_greedy_sampling =
+      [](const SamplingParameters& sp) -> bool {
+    return sp.sampling_mode == SamplingMode::GREEDY && !sp.logprobs &&
+           !sp.use_beam_search && !sp.is_embeddings &&
+           !sp.frequency_penalties.defined() &&
+           !sp.presence_penalties.defined() &&
+           !sp.repetition_penalties.defined() && !sp.filter_mask.defined() &&
+           !sp.filter_bitmask.defined();
+  };
+  const bool supports_precomputed_verify_greedy = Platform::is_musa();
   const auto can_use_precomputed_verify_greedy =
       [&](const torch::Tensor& selected_idxes, int64_t num_rows) -> bool {
-#if defined(USE_MUSA)
     const auto& sp = input.sampling_params;
-    if (!Platform::is_musa() || is_spec_draft_ ||
-        !input.input_params.has_verification_queries() ||
-        sp.sampling_mode != SamplingMode::GREEDY || sp.logprobs ||
-        sp.use_beam_search || sp.is_embeddings ||
-        sp.frequency_penalties.defined() || sp.presence_penalties.defined() ||
-        sp.repetition_penalties.defined() || sp.filter_mask.defined() ||
-        sp.filter_bitmask.defined() || !selected_idxes.defined() ||
+    if (is_spec_draft_ || !input.input_params.has_verification_queries() ||
+        !is_unconstrained_greedy_sampling(sp) || !selected_idxes.defined() ||
         selected_idxes.dim() != 1 || selected_idxes.numel() <= 0 ||
         selected_idxes.numel() != num_rows ||
         !input.input_params.meta.selected_token_idxes_is_identity ||
@@ -616,15 +620,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
            sp.sample_idxes.numel() == selected_idxes.numel() &&
            input.json_object_states.empty() &&
            options_.synthetic_acceptance_rates().empty();
-#else
-    (void)selected_idxes;
-    (void)num_rows;
-    return false;
-#endif
   };
-#if defined(USE_MUSA)
   input.input_params.meta.precompute_verify_greedy = false;
-  if (input.sampling_params.selected_token_idxes.defined() &&
+  if (supports_precomputed_verify_greedy &&
+      input.sampling_params.selected_token_idxes.defined() &&
       input.token_ids.defined() && input.token_ids.dim() >= 1) {
     const int64_t num_rows = input.token_ids.size(0);
     const torch::Tensor pre_idxes = choose_lm_head_selected_token_idxes(
@@ -636,7 +635,6 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     input.input_params.meta.precompute_verify_greedy =
         can_use_precomputed_verify_greedy(pre_idxes, num_rows);
   }
-#endif
   auto model_output = model_executor_->forward(
       input.token_ids, input.positions, kv_caches_, input.input_params);
   const auto image_encode_stats =
@@ -734,16 +732,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         (!options_.enable_speculative_decode() || !is_verify_or_decode_step ||
          Platform::is_musa()) &&
         (!input.skip_sampling_for_logits_only || is_fast_tree_verify) &&
-        sampling_params.sampling_mode == SamplingMode::GREEDY &&
-        !sampling_params.logprobs && !sampling_params.use_beam_search &&
-        !sampling_params.is_embeddings && sample_idxes_compatible &&
-        !sampling_params.filter_bitmask.defined() &&
-        !sampling_params.filter_mask.defined() &&
-        !sampling_params.frequency_penalties.defined() &&
-        !sampling_params.presence_penalties.defined() &&
-        !sampling_params.repetition_penalties.defined();
+        is_unconstrained_greedy_sampling(sampling_params) &&
+        sample_idxes_compatible;
     bool used_precomputed_greedy = false;
     const bool precomputed_greedy_ready =
+        supports_precomputed_verify_greedy &&
         model_output.precomputed_greedy_tokens.defined() &&
         model_output.precomputed_greedy_tokens.dim() == 1 &&
         is_verify_or_decode_step && has_aux_hidden_states &&
@@ -764,13 +757,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     } else {
       if ((Platform::is_npu() || Platform::is_musa()) &&
           options_.enable_speculative_decode()) {
-#if defined(USE_MUSA)
         if (precomputed_greedy_ready) {
           fast_greedy_next_tokens = model_output.precomputed_greedy_tokens;
           used_precomputed_greedy = true;
-        }
-#endif
-        if (!fast_greedy_next_tokens.defined()) {
+        } else {
           fast_greedy_next_tokens =
               try_mtp_greedy_tokens(input,
                                     model_output.hidden_states,
