@@ -15,6 +15,9 @@ limitations under the License.
 
 #pragma once
 
+#include <c10/core/DeviceGuard.h>
+#include <c10/core/Event.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <torch/torch.h>
 
 #include <algorithm>
@@ -24,12 +27,6 @@ limitations under the License.
 #include <optional>
 #include <unordered_map>
 #include <vector>
-
-#if defined(USE_MUSA)
-#include <c10/core/DeviceGuard.h>
-#include <c10/core/Event.h>
-#include <c10/core/impl/DeviceGuardImplInterface.h>
-#endif
 
 #include "util/tensor_helper.h"
 
@@ -44,7 +41,6 @@ limitations under the License.
 // standalone pinned buffer so active H2D transfers are never overwritten.
 namespace xllm::musa_pinned_staging {
 
-#if defined(USE_MUSA)
 inline c10::DeviceIndex resolve_musa_device_index(const c10::Device& device) {
   if (device.has_index()) {
     return device.index();
@@ -175,7 +171,6 @@ inline void mark_pin_slot_in_flight(PinRing<kSlots>& ring,
   slot.dma_done->record(impl->getStream(guarded_dev));
   slot.in_flight = true;
 }
-#endif
 
 inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
                                         const std::vector<int32_t>& second,
@@ -183,7 +178,6 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
                                         torch::Tensor& second_host_out,
                                         torch::Tensor& first_device_inout,
                                         torch::Tensor& second_device_inout) {
-#if defined(USE_MUSA)
   constexpr size_t kMaxPackedBytes = 16384;
   if (first.empty() || second.empty() ||
       first_device_inout.device().type() != c10::DeviceType::PrivateUse1 ||
@@ -249,21 +243,11 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
                            dev_base + second_offset,
                            packed);
   return true;
-#else
-  (void)first;
-  (void)second;
-  (void)first_host_out;
-  (void)second_host_out;
-  (void)first_device_inout;
-  (void)second_device_inout;
-  return false;
-#endif
 }
 
 inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
                                    const torch::TensorOptions& options,
                                    torch::Tensor& device_out) {
-#if defined(USE_MUSA)
   constexpr size_t kMaxElements = 1024;
   if (values.empty() || values.size() > kMaxElements ||
       options.device().type() != c10::DeviceType::PrivateUse1) {
@@ -294,18 +278,11 @@ inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
   device_out = get_tensor_from_blob(
       {count}, torch::kLong, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   return true;
-#else
-  (void)values;
-  (void)options;
-  (void)device_out;
-  return false;
-#endif
 }
 
 inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
                                    const torch::TensorOptions& options,
                                    torch::Tensor& device_out) {
-#if defined(USE_MUSA)
   constexpr size_t kMaxElements = 1024;
   if (values.empty() || values.size() > kMaxElements ||
       options.device().type() != c10::DeviceType::PrivateUse1) {
@@ -352,12 +329,6 @@ inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
         {count}, torch::kInt, dev_bytes.data_ptr<uint8_t>(), dev_bytes);
   }
   return true;
-#else
-  (void)values;
-  (void)options;
-  (void)device_out;
-  return false;
-#endif
 }
 
 template <typename EntryVec, typename DetachFn>
@@ -370,7 +341,6 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
                                         uint64_t& attention_buffer_capacity,
                                         uint64_t& attention_buffer_bytes,
                                         DetachFn&& detach_if_shared) {
-#if defined(USE_MUSA)
   if (fixed_capacity || target_device.type() != c10::DeviceType::PrivateUse1 ||
       total_bytes > 65536) {
     return false;
@@ -440,18 +410,6 @@ inline bool try_stage_attention_entries(const EntryVec& entries,
     }
   }
   return true;
-#else
-  (void)entries;
-  (void)total_bytes;
-  (void)fixed_capacity;
-  (void)target_device;
-  (void)attention_host_buffer;
-  (void)attention_device_buffer;
-  (void)attention_buffer_capacity;
-  (void)attention_buffer_bytes;
-  (void)detach_if_shared;
-  return false;
-#endif
 }
 
 class ForwardInputPinRing final {

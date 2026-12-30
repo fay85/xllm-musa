@@ -44,12 +44,12 @@ limitations under the License.
 #include "platform/dcu/dcu_layer_synchronizer.h"
 #endif
 #if defined(USE_MUSA)
+#include "core/framework/model/musa_pinned_staging.h"
 #include "platform/musa/musa_layer_synchronizer.h"
 #endif
 
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/model/mtp_topk_state.h"
-#include "core/framework/model/musa_pinned_staging.h"
 #include "core/framework/model/typed_block_tables.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/platform/platform.h"
@@ -300,6 +300,7 @@ struct AttentionInput {
       return true;
     }
 
+#if defined(USE_MUSA)
     if (reuse_policy == BufferReusePolicy::COPY_ON_WRITE &&
         musa_pinned_staging::try_stage_attention_entries(
             entries,
@@ -313,6 +314,7 @@ struct AttentionInput {
             [this]() { detach_attention_buffer_if_shared(); })) {
       return true;
     }
+#endif
     if (reuse_policy == BufferReusePolicy::COPY_ON_WRITE) {
       detach_attention_buffer_if_shared();
     }
