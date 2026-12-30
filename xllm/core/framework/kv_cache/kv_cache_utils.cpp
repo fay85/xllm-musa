@@ -15,14 +15,18 @@ limitations under the License.
 
 #include "framework/kv_cache/kv_cache_utils.h"
 
+#include <fcntl.h>
 #include <glog/logging.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <limits>
 #include <sstream>
 
@@ -31,6 +35,7 @@ limitations under the License.
 #include "framework/block/block_utils.h"
 #include "framework/kv_cache/cache_layout_builder.h"
 #include "framework/kv_cache/kv_cache_shape.h"
+#include "framework/parallel_state/process_group.h"
 #include "util/utils.h"
 #if defined(USE_NPU)
 #include <c10/core/DeviceGuard.h>
@@ -75,51 +80,6 @@ void free_acl_tensor(void* ptr) {
   CHECK(acl_ret == ACL_SUCCESS)
       << "aclrtFree failed, ret=" << std::hex << acl_ret << ", ptr=" << ptr;
 }
-
-class DsaDecodeHostKVAllocator final : public KVCacheTensorAllocator {
- public:
-  torch::Tensor allocate(KVCacheTensorRole role,
-                         const std::vector<int64_t>& shape,
-                         torch::ScalarType dtype,
-                         const torch::Device& device) override {
-    CHECK(role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE);
-    CHECK(device.is_privateuseone());
-    CHECK_EQ(dtype, torch::kBFloat16);
-    CHECK_EQ(shape.size(), 4);
-    CHECK(shape[0] > 0 && shape[1] == 128 && shape[2] == 1 &&
-          shape[3] == (role == KVCacheTensorRole::KEY ? 512 : 64));
-    const c10::DeviceGuard guard(device);
-    const size_t bytes = get_tensor_nbytes(shape, dtype);
-    const size_t alignment = host_page_size();
-    CHECK_LE(bytes, std::numeric_limits<size_t>::max() - 2 * (alignment - 1));
-    const size_t mapped_bytes = (bytes + alignment - 1) / alignment * alignment;
-    void* allocation = nullptr;
-    CHECK_EQ(aclrtMallocHost(&allocation, mapped_bytes + alignment - 1),
-             ACL_SUCCESS)
-        << "Cannot allocate DSA Host KV, bytes=" << bytes;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(allocation);
-    void* address = reinterpret_cast<void*>(
-        base + (alignment - base % alignment) % alignment);
-    prefault_host_pages(address, mapped_bytes);
-    void* alias = nullptr;
-    CHECK_EQ(aclrtHostRegister(
-                 address, mapped_bytes, ACL_HOST_REGISTER_MAPPED, &alias),
-             ACL_SUCCESS)
-        << "Cannot map DSA Host KV, bytes=" << mapped_bytes;
-    CHECK_NE(alias, nullptr);
-    std::shared_ptr<void> storage(address, [device, allocation](void* mapped) {
-      const c10::DeviceGuard release_guard(device);
-      CHECK_EQ(aclrtHostUnregister(mapped), ACL_SUCCESS)
-          << "Cannot release DSA Host KV with a live device mapping.";
-      CHECK_EQ(aclrtFreeHost(allocation), ACL_SUCCESS);
-    });
-    return torch::from_blob(
-        address,
-        shape,
-        [storage = std::move(storage)](void*) {},
-        torch::dtype(dtype).device(torch::kCPU));
-  }
-};
 #endif
 
 // Per-token fp32 scale tensor, shaped as the cache shape with the trailing
@@ -487,10 +447,6 @@ aclFormat get_npu_kv_cache_format(const std::string& model_type) {
   return use_npu_nz_kv_cache_layout(model_type) ? ACL_FORMAT_FRACTAL_NZ
                                                 : ACL_FORMAT_ND;
 }
-
-std::shared_ptr<KVCacheTensorAllocator> dsa_decode_host_kv_allocator() {
-  return std::make_shared<DsaDecodeHostKVAllocator>();
-}
 #endif
 
 namespace {
@@ -606,6 +562,164 @@ HostPageAlignedRegion::~HostPageAlignedRegion() {
 #if !defined(USE_MLU) && !defined(USE_MUSA)
   release_host_region(base_ptr, total_bytes);
 #endif
+}
+
+SharedHostKVRegion::SharedHostKVRegion(int32_t descriptor,
+                                       int64_t bytes,
+                                       const torch::Device& device)
+    : descriptor_(descriptor), bytes_(bytes), device_(device) {
+  data_ =
+      mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor_, 0);
+  PCHECK(data_ != MAP_FAILED) << "Cannot map shared Host KV region";
+}
+
+SharedHostKVRegion::~SharedHostKVRegion() {
+#if defined(USE_NPU)
+  if (!pinned_.empty()) {
+    const c10::DeviceGuard guard(device_);
+    for (void* address : pinned_) {
+      CHECK_EQ(aclrtHostUnregister(address), ACL_SUCCESS)
+          << "Cannot unregister shared Host KV region";
+    }
+  }
+#endif
+  PCHECK(munmap(data_, bytes_) == 0);
+  close(descriptor_);
+}
+
+void SharedHostKVRegion::pin(int64_t offset, int64_t bytes, bool prefault) {
+  pin_on_device(offset, bytes, device_, prefault);
+}
+
+void SharedHostKVRegion::pin_on_device(int64_t offset,
+                                       int64_t bytes,
+                                       const torch::Device& device,
+                                       bool prefault) {
+#if defined(USE_NPU)
+  if (device.is_cpu()) {
+    return;
+  }
+  const c10::DeviceGuard guard(device);
+  void* address = at(offset);
+  if (prefault) {
+    prefault_host_pages(address, static_cast<size_t>(bytes));
+  }
+  PCHECK(mlock(address, bytes) == 0) << "Cannot lock shared Host KV pages";
+  void* mapped = nullptr;
+  CHECK_EQ(aclrtHostRegister(address, bytes, ACL_HOST_REGISTER_MAPPED, &mapped),
+           ACL_SUCCESS)
+      << "Cannot register shared Host KV pages, bytes=" << bytes;
+  CHECK_NE(mapped, nullptr);
+  if (pinned_.empty()) {
+    device_ = device;
+  } else {
+    CHECK(device_ == device)
+        << "Shared Host KV mapping must stay on one device";
+  }
+  pinned_.emplace_back(address);
+#else
+  static_cast<void>(offset);
+  static_cast<void>(bytes);
+  static_cast<void>(device);
+  static_cast<void>(prefault);
+#endif
+}
+
+torch::Tensor gather_shared_host_metadata(ProcessGroup& group,
+                                          const torch::Tensor& metadata) {
+  const torch::Tensor result =
+      group.allgather_base_sync(metadata.to(group.device()))
+          .to(torch::kCPU)
+          .contiguous();
+  CHECK_EQ(result.dim(), 2);
+  CHECK_EQ(result.size(0), group.world_size());
+  CHECK_EQ(result.size(1), metadata.numel());
+  return result;
+}
+
+LocalHostCohort discover_local_host_cohort(ProcessGroup& group,
+                                           int64_t layout_tag,
+                                           int64_t expected_bytes,
+                                           int64_t subgroup_id,
+                                           const char* label) {
+  std::ifstream boot_file("/proc/sys/kernel/random/boot_id");
+  std::string boot_id;
+  CHECK(std::getline(boot_file, boot_id) && !boot_id.empty());
+  struct stat pid_namespace{};
+  PCHECK(stat("/proc/self/ns/pid", &pid_namespace) == 0);
+  const int64_t host_tag =
+      static_cast<int64_t>(std::hash<std::string>{}(boot_id));
+  const int64_t namespace_tag = static_cast<int64_t>(pid_namespace.st_ino);
+  const auto integer = torch::TensorOptions().dtype(torch::kInt64);
+  const torch::Tensor info = gather_shared_host_metadata(
+      group,
+      torch::tensor(
+          {host_tag, namespace_tag, layout_tag, expected_bytes, subgroup_id},
+          integer));
+  const auto ranks = info.accessor<int64_t, 2>();
+  LocalHostCohort cohort;
+  cohort.rank_count = 0;
+  for (int32_t index = 0; index < group.world_size(); ++index) {
+    if (ranks[index][0] != host_tag || ranks[index][1] != namespace_tag ||
+        ranks[index][4] != subgroup_id) {
+      continue;
+    }
+    CHECK(ranks[index][2] == layout_tag && ranks[index][3] == expected_bytes)
+        << "Inconsistent " << label << " layout on local rank " << index;
+    if (cohort.leader < 0) {
+      cohort.leader = index;
+    }
+    if (index == group.rank()) {
+      cohort.local_rank = cohort.rank_count;
+    }
+    ++cohort.rank_count;
+  }
+  CHECK_GE(cohort.leader, 0);
+  CHECK_GT(cohort.rank_count, 0);
+  cohort.is_owner = !cohort.shared() || group.rank() == cohort.leader;
+  return cohort;
+}
+
+std::shared_ptr<SharedHostKVRegion> open_shared_host_kv_region(
+    ProcessGroup& group,
+    const LocalHostCohort& cohort,
+    int64_t mapping_bytes,
+    const torch::Device& device,
+    const char* region_name,
+    const char* label) {
+  const auto integer = torch::TensorOptions().dtype(torch::kInt64);
+  int32_t descriptor = -1;
+  struct stat identity{};
+  if (cohort.shared() && cohort.is_owner) {
+    descriptor = memfd_create(region_name, MFD_CLOEXEC);
+    PCHECK(descriptor >= 0) << "Cannot create shared " << label;
+    PCHECK(ftruncate(descriptor, mapping_bytes) == 0);
+    PCHECK(fstat(descriptor, &identity) == 0);
+  }
+  const torch::Tensor locations = gather_shared_host_metadata(
+      group,
+      torch::tensor({static_cast<int64_t>(getpid()),
+                     static_cast<int64_t>(descriptor),
+                     static_cast<int64_t>(identity.st_dev),
+                     static_cast<int64_t>(identity.st_ino)},
+                    integer));
+  if (!cohort.shared()) {
+    return nullptr;
+  }
+  if (!cohort.is_owner) {
+    const auto leader_info = locations.accessor<int64_t, 2>()[cohort.leader];
+    const std::string path = "/proc/" + std::to_string(leader_info[0]) +
+                             "/fd/" + std::to_string(leader_info[1]);
+    descriptor = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    PCHECK(descriptor >= 0) << "Cannot open peer " << label << ": " << path;
+    PCHECK(fstat(descriptor, &identity) == 0);
+    CHECK(static_cast<int64_t>(identity.st_dev) == leader_info[2] &&
+          static_cast<int64_t>(identity.st_ino) == leader_info[3] &&
+          identity.st_size == mapping_bytes)
+        << label << " descriptor does not match the local leader";
+  }
+  return std::make_shared<SharedHostKVRegion>(
+      descriptor, mapping_bytes, device);
 }
 
 std::optional<std::string> validate_host_cache_options(

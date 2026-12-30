@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/util/scope_guard.h"
+#include "framework/kv_cache/decode_dsa_host_kv_cache.h"
 #include "framework/kv_cache/deepseek_v4_cache_geometry.h"
 #include "framework/kv_cache/host_cache_plan.h"
 #include "framework/kv_cache/kv_cache_estimation.h"
@@ -76,12 +77,20 @@ class HostPoolProcessGroup final : public ProcessGroup {
  public:
   class Exchange final {
    public:
-    explicit Exchange(int32_t world_size = 2)
-        : world_size(world_size), ready(world_size), inputs(world_size) {}
+    explicit Exchange(int32_t world_size = 2,
+                      std::vector<int64_t> host_ids = {})
+        : world_size(world_size),
+          ready(world_size),
+          inputs(world_size),
+          host_ids(std::move(host_ids)) {
+      EXPECT_TRUE(this->host_ids.empty() ||
+                  this->host_ids.size() == static_cast<size_t>(world_size));
+    }
 
     const int32_t world_size;
     std::barrier<> ready;
     std::vector<std::array<torch::Tensor, 3>> inputs;
+    std::vector<int64_t> host_ids;
   };
 
   HostPoolProcessGroup(int32_t rank, Exchange& exchange)
@@ -90,19 +99,32 @@ class HostPoolProcessGroup final : public ProcessGroup {
 
   torch::Tensor allgather_base_sync(const torch::Tensor& input) override {
     const size_t phase = phase_++;
+    collective_widths_.push_back(input.numel());
     exchange_.inputs.at(rank()).at(phase) = input;
     exchange_.ready.arrive_and_wait();
     std::vector<torch::Tensor> gathered;
     gathered.reserve(world_size());
-    for (const auto& rank_inputs : exchange_.inputs) {
-      gathered.emplace_back(rank_inputs.at(phase));
+    for (int32_t peer = 0; peer < world_size(); ++peer) {
+      torch::Tensor peer_input = exchange_.inputs.at(peer).at(phase);
+      if (phase == 0 && !exchange_.host_ids.empty() &&
+          exchange_.host_ids.at(peer) != exchange_.host_ids.at(rank())) {
+        peer_input = peer_input.to(torch::kCPU).contiguous().clone();
+        peer_input.data_ptr<int64_t>()[0] ^=
+            (exchange_.host_ids.at(peer) ^ exchange_.host_ids.at(rank()));
+      }
+      gathered.emplace_back(std::move(peer_input));
     }
     return torch::stack(gathered);
+  }
+
+  const std::vector<int64_t>& collective_widths() const {
+    return collective_widths_;
   }
 
  private:
   Exchange& exchange_;
   size_t phase_ = 0;
+  std::vector<int64_t> collective_widths_;
 };
 
 TEST(CacheLayoutBuilderTest,
@@ -3630,5 +3652,117 @@ TEST(CacheLayoutBuilderTest,
   }
   ASSERT_TRUE(ctx2->finish());
 }
+
+#if defined(USE_NPU)
+TEST(CacheLayoutBuilderTest, DecodeDsaHostKvAllocatorSharesMemfdWithinTpGroup) {
+  constexpr int32_t kWorldSize = 2;
+  constexpr int64_t kFullLayers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {2, 128, 1, 512};
+  dimensions.value_cache_shape = {2, 128, 1, 64};
+  const KVCacheShape shape(std::move(dimensions));
+
+  HostPoolProcessGroup::Exchange exchange(kWorldSize);
+  std::array<bool, kWorldSize> owns_pool{};
+  std::array<std::vector<torch::Tensor>, kWorldSize> key_tensors;
+  std::array<std::vector<torch::Tensor>, kWorldSize> value_tensors;
+  std::vector<std::thread> workers;
+  workers.reserve(kWorldSize);
+  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+    workers.emplace_back([&, rank]() {
+      HostPoolProcessGroup group(rank, exchange);
+      std::shared_ptr<KVCacheTensorAllocator> allocator =
+          dsa_decode_host_kv_allocator(
+              &group, &shape, kFullLayers, torch::kBFloat16, &owns_pool[rank]);
+      for (int64_t layer = 0; layer < kFullLayers; ++layer) {
+        key_tensors[rank].push_back(
+            allocator->allocate(KVCacheTensorRole::KEY,
+                                shape.key_cache_shape(),
+                                torch::kBFloat16,
+                                torch::Device(torch::kCPU)));
+        value_tensors[rank].push_back(
+            allocator->allocate(KVCacheTensorRole::VALUE,
+                                shape.value_cache_shape(),
+                                torch::kBFloat16,
+                                torch::Device(torch::kCPU)));
+      }
+    });
+  }
+  for (std::thread& worker : workers) {
+    worker.join();
+  }
+
+  EXPECT_TRUE(owns_pool[0]);
+  EXPECT_FALSE(owns_pool[1]);
+  ASSERT_EQ(key_tensors[0].size(), static_cast<size_t>(kFullLayers));
+  ASSERT_EQ(value_tensors[1].size(), static_cast<size_t>(kFullLayers));
+  key_tensors[0][0].fill_(3.5f);
+  value_tensors[0][1].fill_(-2.25f);
+  EXPECT_TRUE(key_tensors[1][0].eq(3.5f).all().item<bool>());
+  EXPECT_TRUE(value_tensors[1][1].eq(-2.25f).all().item<bool>());
+}
+
+TEST(CacheLayoutBuilderTest,
+     DecodeDsaHostKvAllocatorKeepsCollectiveOrderOnSplitNodeCohort) {
+  constexpr int32_t kWorldSize = 4;
+  constexpr int64_t kFullLayers = 2;
+  KVCacheShapeDimensions dimensions;
+  dimensions.key_cache_shape = {2, 128, 1, 512};
+  dimensions.value_cache_shape = {2, 128, 1, 64};
+  const KVCacheShape shape(std::move(dimensions));
+
+  // Simulate a 3+1 split across two nodes (ranks 0,1,2 on node 0; rank 3
+  // singleton on node 1) within one TP=4 host group.
+  HostPoolProcessGroup::Exchange exchange(kWorldSize, {0, 0, 0, 1});
+  std::array<bool, kWorldSize> owns_pool{};
+  std::array<std::vector<int64_t>, kWorldSize> collective_widths;
+  std::array<std::shared_ptr<KVCacheTensorAllocator>, kWorldSize> allocators;
+  std::array<std::vector<torch::Tensor>, kWorldSize> key_tensors;
+  std::array<std::vector<torch::Tensor>, kWorldSize> value_tensors;
+  std::vector<std::thread> workers;
+  workers.reserve(kWorldSize);
+  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+    workers.emplace_back([&, rank]() {
+      HostPoolProcessGroup group(rank, exchange);
+      allocators[rank] = dsa_decode_host_kv_allocator(
+          &group, &shape, kFullLayers, torch::kBFloat16, &owns_pool[rank]);
+      collective_widths[rank] = group.collective_widths();
+      if (rank < 3) {
+        for (int64_t layer = 0; layer < kFullLayers; ++layer) {
+          key_tensors[rank].push_back(
+              allocators[rank]->allocate(KVCacheTensorRole::KEY,
+                                         shape.key_cache_shape(),
+                                         torch::kBFloat16,
+                                         torch::Device(torch::kCPU)));
+          value_tensors[rank].push_back(
+              allocators[rank]->allocate(KVCacheTensorRole::VALUE,
+                                         shape.value_cache_shape(),
+                                         torch::kBFloat16,
+                                         torch::Device(torch::kCPU)));
+        }
+      }
+    });
+  }
+  for (std::thread& worker : workers) {
+    worker.join();
+  }
+
+  const std::vector<int64_t> kExpectedWidths = {5, 4, 1};
+  for (int32_t rank = 0; rank < kWorldSize; ++rank) {
+    ASSERT_NE(allocators[rank], nullptr);
+    EXPECT_EQ(collective_widths[rank], kExpectedWidths) << "rank=" << rank;
+  }
+  EXPECT_TRUE(owns_pool[0]);
+  EXPECT_FALSE(owns_pool[1]);
+  EXPECT_FALSE(owns_pool[2]);
+  EXPECT_TRUE(owns_pool[3]);
+  key_tensors[0][0].fill_(4.25f);
+  value_tensors[0][1].fill_(-1.5f);
+  EXPECT_TRUE(key_tensors[1][0].eq(4.25f).all().item<bool>());
+  EXPECT_TRUE(key_tensors[2][0].eq(4.25f).all().item<bool>());
+  EXPECT_TRUE(value_tensors[1][1].eq(-1.5f).all().item<bool>());
+  EXPECT_TRUE(value_tensors[2][1].eq(-1.5f).all().item<bool>());
+}
+#endif
 
 }  // namespace xllm

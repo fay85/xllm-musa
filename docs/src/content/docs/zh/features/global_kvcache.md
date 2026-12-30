@@ -291,7 +291,7 @@ sequenceDiagram
 
 在 PD 分离场景中，Mooncake Store 准入和 Host→HBM 恢复发生在 **Prefill** 实例。Decode 会在 Prefill 开始前预分配目标 Device Block，并且在请求准入时只探测 Device Prefix Cache；Decode 不会 mount Host alias、从 Mooncake 获取 prefix 或调度 Host→Device 恢复。Decode 仍需开启 Store 并配置 Host Cache 容量，用于自身的写回流程。
 
-在 Ascend 上，Python GLM DSA 的 PD PUSH Decode 可同时设置 `--decode_dsa_host_memory_gb` 和 `--max_host_memory_utilization`。前者为每个 Decode rank 的活跃 latent/RoPE KV 分配 Host 内存，后者为节点共享的 Host Prefix Cache 分配容量。写回时，latent/RoPE 从活跃 Host 池复制，index 和独立 draft KV 从 HBM 复制。设置 `--enable_kvcache_store` 后，Decode 可以把完整块发布到 Mooncake Store，供 Prefill 恢复。
+在 Ascend 上，Python GLM DSA 的 PD PUSH Decode 可同时设置 `--decode_dsa_host_memory_gb` 和 `--max_host_memory_utilization`。前者设置单节点（per-node）活跃 latent/RoPE KV 的 Host 总预算（同节点同一 TP 组内共享去重，并按本机独立池数均分），后者为节点共享的 Host Prefix Cache 分配容量。写回时，latent/RoPE 从活跃 Host 池复制，index 和独立 draft KV 从 HBM 复制。设置 `--enable_kvcache_store` 后，Decode 可以把完整块发布到 Mooncake Store，供 Prefill 恢复。
 
 在 CANN 9.1 上启用 Decode Host KV 时，在启动 **Prefill 和 Decode** 的进程环境中均设置以下变量，让 Mooncake PD PUSH 使用 ADXL 中转缓冲池。
 

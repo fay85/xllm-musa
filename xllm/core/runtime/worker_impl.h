@@ -447,6 +447,10 @@ class WorkerImpl {
   bool allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
                                  bool use_huge_page_allocator = false);
 
+  int32_t local_world_size() const;
+  NodeHostPoolBudget resolve_prefill_layerwise_host_budget() const;
+  NodeHostPoolBudget resolve_decode_dsa_host_budget() const;
+
   std::optional<std::string> validate_unscaled_fp8_kv_cache() const;
 
   // Install the PUSH completion fence after the transfer backend is created.

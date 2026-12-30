@@ -79,6 +79,7 @@ limitations under the License.
 #include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/kv_cache/decode_dsa_host_kv_cache.h"
 #include "core/framework/kv_cache/kv_cache_estimation.h"
 #include "core/framework/lora/lora_runtime.h"
 #include "core/framework/speculative/draft_config.h"
@@ -611,6 +612,8 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   const bool enable_linear_attention = layout_options.enable_linear_attention();
   const bool enable_lighting_indexer = args.index_n_heads() > 0;
   std::shared_ptr<KVCacheTensorAllocator> tensor_allocator;
+  bool owns_decode_dsa_host_pool = true;
+  bool shared_decode_dsa_host_pool = false;
   if (kv_cache_shape.uses_decode_dsa_host_kv()) {
 #if defined(USE_NPU)
     CHECK(!is_spec_draft_ && !options_.is_draft_engine() &&
@@ -618,7 +621,33 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
           kv_cache_transfer_ != nullptr)
         << "Decode DSA Host KV allocation requires a target Decode worker "
            "with KV transfer.";
-    tensor_allocator = dsa_decode_host_kv_allocator();
+    ProcessGroup* decode_host_group = parallel_args_.tp_cp_group_;
+    if (options_.enable_offline_inference() ||
+        parallel_args_.world_size() == parallel_args_.dp_size()) {
+      decode_host_group = nullptr;
+    } else {
+      CHECK(decode_host_group != nullptr)
+          << "Decode DSA Host KV sharing requires a TP x CP process group.";
+      CHECK_EQ(decode_host_group->world_size(),
+               parallel_args_.world_size() / parallel_args_.dp_size());
+      shared_decode_dsa_host_pool = true;
+    }
+    const int64_t total_layers = get_num_layers();
+    int64_t num_full_layers = total_layers;
+    if (enable_linear_attention) {
+      num_full_layers = 0;
+      for (int64_t layer = 0; layer < total_layers; ++layer) {
+        if (!is_linear_attention_layer(
+                layer, args.full_attention_interval(), args.layer_types())) {
+          ++num_full_layers;
+        }
+      }
+    }
+    tensor_allocator = dsa_decode_host_kv_allocator(decode_host_group,
+                                                    &kv_cache_shape,
+                                                    num_full_layers,
+                                                    dtype_,
+                                                    &owns_decode_dsa_host_pool);
 #else
     LOG(FATAL) << "Decode DSA Host KV allocation requires an NPU build.";
 #endif
@@ -779,11 +808,13 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         parallel_args_.world_size() == parallel_args_.dp_size()) {
       host_group = nullptr;
     }
+    const NodeHostPoolBudget prefill_host_budget =
+        resolve_prefill_layerwise_host_budget();
     prefill_layerwise_kv_cache_ = std::make_shared<PrefillLayerwiseKVCache>(
         kv_cache_shape,
         create_options,
         prefill_layerwise_reuse_window,
-        cache_config.prefill_layerwise_host_memory_bytes(),
+        prefill_host_budget.per_pool_bytes,
         kv_caches_,
         host_group,
         parallel_args_.kv_split_size_effective(),
@@ -825,12 +856,14 @@ bool WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         kv_caches_, create_options, worker_rank, model_role, "runtime");
   }
   if (create_options.device().is_cpu() ||
-      kv_cache_shape.uses_decode_dsa_host_kv()) {
+      (kv_cache_shape.uses_decode_dsa_host_kv() && owns_decode_dsa_host_pool)) {
     const size_t host_storage_bytes = worker_host_cache_bytes(kv_caches_);
     if (host_storage_bytes > 0) {
+      const char* pool_scope =
+          shared_decode_dsa_host_pool ? "shared_tp" : "worker";
       LOG(INFO) << "[KVCacheInit] component=worker tier=host event=capacity"
                 << " pool=runtime worker_rank=" << worker_rank
-                << " model_role=" << model_role << " scope=worker"
+                << " model_role=" << model_role << " scope=" << pool_scope
                 << " allocated_gb=" << host_storage_bytes / kBytesPerGB;
     }
   }
@@ -1062,6 +1095,44 @@ int64_t WorkerImpl::cache_budget_bytes() {
                           : 0);
 }
 
+int32_t WorkerImpl::local_world_size() const {
+  if (parallel_args_.host_cache_local_world_size_ > 0) {
+    return parallel_args_.host_cache_local_world_size_;
+  }
+  const int32_t nnodes = std::max<int32_t>(1, options_.nnodes());
+  CHECK_EQ(parallel_args_.world_size() % nnodes, 0)
+      << "world_size=" << parallel_args_.world_size()
+      << " must be divisible by nnodes=" << nnodes;
+  return std::max<int32_t>(1, parallel_args_.world_size() / nnodes);
+}
+
+NodeHostPoolBudget WorkerImpl::resolve_prefill_layerwise_host_budget() const {
+  const KVCacheConfig& config = KVCacheConfig::get_instance();
+  const bool share_within_group =
+      !options_.enable_offline_inference() &&
+      parallel_args_.world_size() > parallel_args_.dp_size();
+  return resolve_node_host_pool_budget(
+      config.prefill_layerwise_host_memory_bytes(),
+      local_world_size(),
+      parallel_args_.world_size(),
+      parallel_args_.dp_size(),
+      parallel_args_.kv_split_size_effective(),
+      share_within_group);
+}
+
+NodeHostPoolBudget WorkerImpl::resolve_decode_dsa_host_budget() const {
+  const KVCacheConfig& config = KVCacheConfig::get_instance();
+  const bool share_within_group =
+      !options_.enable_offline_inference() &&
+      parallel_args_.world_size() > parallel_args_.dp_size();
+  return resolve_node_host_pool_budget(config.decode_dsa_host_memory_bytes(),
+                                       local_world_size(),
+                                       parallel_args_.world_size(),
+                                       parallel_args_.dp_size(),
+                                       /*kv_split_size=*/1,
+                                       share_within_group);
+}
+
 KVCacheEstimateOptions WorkerImpl::cache_estimate_options(int64_t bytes) const {
   const ModelArgs& args = context_.get_model_args();
   const KVCacheConfig& config = KVCacheConfig::get_instance();
@@ -1108,9 +1179,13 @@ KVCacheEstimateOptions WorkerImpl::cache_estimate_options(int64_t bytes) const {
     if (options_.backend() == "llm") {
       estimate.prefill_layerwise_reuse_window =
           config.prefill_layerwise_reuse_window();
-      estimate.prefill_layerwise_host_memory_bytes =
-          config.prefill_layerwise_host_memory_bytes();
       if (estimate.prefill_layerwise_reuse_window > 0) {
+        const NodeHostPoolBudget prefill_host_budget =
+            resolve_prefill_layerwise_host_budget();
+        estimate.prefill_layerwise_host_memory_bytes =
+            prefill_host_budget.per_pool_bytes;
+        estimate.prefill_layerwise_ranks_per_pool =
+            prefill_host_budget.ranks_per_pool;
         const auto eligibility = build_prefill_layerwise_eligibility(
             options_,
             args.model_type(),
@@ -1173,9 +1248,17 @@ KVCacheCapacity WorkerImpl::estimate_model_cache_capacity(
           SpeculativeConfig::draft_manages_own_kv_shape(
               options_.speculative_algorithm()))
         << "Decode DSA Host KV requires an independent draft KV layout.";
+    const NodeHostPoolBudget decode_host_budget =
+        resolve_decode_dsa_host_budget();
+    LOG(INFO) << "Decode DSA Host node budget: node_bytes="
+              << config.decode_dsa_host_memory_bytes()
+              << ", local_world_size=" << local_world_size()
+              << ", local_pools=" << decode_host_budget.local_pools
+              << ", ranks_per_pool=" << decode_host_budget.ranks_per_pool
+              << ", per_pool_bytes=" << decode_host_budget.per_pool_bytes;
     apply_decode_dsa_host_budget(
         capacity,
-        config.decode_dsa_host_memory_bytes(),
+        decode_host_budget.per_pool_bytes,
         runtime::get_dsa_decode_selection_rows(options_));
 #else
     LOG(FATAL) << "Decode DSA Host KV requires an NPU build.";

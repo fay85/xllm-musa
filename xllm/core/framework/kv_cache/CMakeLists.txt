@@ -51,6 +51,7 @@ cc_library(
   HDRS
     cache_layout_builder.h
     cache_layout_types.h
+    decode_dsa_host_kv_cache.h
     deepseek_v4_kv_cache_impl.h
     host_cache_shared_arena.h
     host_cache_plane_layout.h
@@ -69,6 +70,7 @@ cc_library(
     quantized_kv_cache_impl.h
   SRCS
     cache_layout_builder.cpp
+    decode_dsa_host_kv_cache.cpp
     deepseek_v4_kv_cache_impl.cpp
     host_cache_shared_arena.cpp
     host_cache_plane_layout.cpp

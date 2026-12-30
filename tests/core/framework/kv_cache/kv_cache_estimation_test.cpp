@@ -2171,4 +2171,136 @@ TEST(KVCacheEstimationTest, DecodeDsaHostNopeAndSharedKPoolBudget) {
   EXPECT_LE(plan.target.n_blocks(), expected_host_limit);
   EXPECT_EQ(plan.target.n_blocks(), plan.draft.n_blocks());
 }
+
+TEST(KVCacheEstimationTest, ResolveNodeHostPoolBudgetSplitsPerNodeCap) {
+  constexpr int64_t kGiB = 1LL << 30;
+  {
+    SCOPED_TRACE("single_node_dp16_tp1");
+    const NodeHostPoolBudget budget = resolve_node_host_pool_budget(
+        /*node_budget_bytes=*/512 * kGiB,
+        /*local_world_size=*/16,
+        /*world_size=*/16,
+        /*dp_size=*/16,
+        /*kv_split_size=*/1,
+        /*share_within_group=*/false);
+    EXPECT_EQ(budget.local_pools, 16);
+    EXPECT_EQ(budget.ranks_per_pool, 1);
+    EXPECT_EQ(budget.per_pool_bytes, 32 * kGiB);
+  }
+  {
+    SCOPED_TRACE("single_node_dp4_tp4_shared");
+    const NodeHostPoolBudget budget = resolve_node_host_pool_budget(
+        /*node_budget_bytes=*/512 * kGiB,
+        /*local_world_size=*/16,
+        /*world_size=*/16,
+        /*dp_size=*/4,
+        /*kv_split_size=*/1,
+        /*share_within_group=*/true);
+    EXPECT_EQ(budget.local_pools, 4);
+    EXPECT_EQ(budget.ranks_per_pool, 4);
+    EXPECT_EQ(budget.per_pool_bytes, 128 * kGiB);
+  }
+  {
+    SCOPED_TRACE("two_nodes_dp8_tp4_and_kv_split");
+    const NodeHostPoolBudget decode_budget = resolve_node_host_pool_budget(
+        /*node_budget_bytes=*/512 * kGiB,
+        /*local_world_size=*/16,
+        /*world_size=*/32,
+        /*dp_size=*/8,
+        /*kv_split_size=*/1,
+        /*share_within_group=*/true);
+    EXPECT_EQ(decode_budget.local_pools, 4);
+    EXPECT_EQ(decode_budget.ranks_per_pool, 4);
+    EXPECT_EQ(decode_budget.per_pool_bytes, 128 * kGiB);
+
+    const NodeHostPoolBudget split_budget = resolve_node_host_pool_budget(
+        /*node_budget_bytes=*/512 * kGiB,
+        /*local_world_size=*/16,
+        /*world_size=*/16,
+        /*dp_size=*/2,
+        /*kv_split_size=*/2,
+        /*share_within_group=*/true);
+    EXPECT_EQ(split_budget.local_pools, 4);
+    EXPECT_EQ(split_budget.ranks_per_pool, 4);
+    EXPECT_EQ(split_budget.per_pool_bytes, 128 * kGiB);
+  }
+  {
+    SCOPED_TRACE("tiny_positive_cap_stays_positive_and_zero_stays_zero");
+    const NodeHostPoolBudget tiny = resolve_node_host_pool_budget(
+        /*node_budget_bytes=*/4,
+        /*local_world_size=*/16,
+        /*world_size=*/16,
+        /*dp_size=*/16,
+        /*kv_split_size=*/1,
+        /*share_within_group=*/false);
+    EXPECT_EQ(tiny.per_pool_bytes, 1);
+
+    const NodeHostPoolBudget unlimited = resolve_node_host_pool_budget(
+        /*node_budget_bytes=*/0,
+        /*local_world_size=*/16,
+        /*world_size=*/16,
+        /*dp_size=*/4,
+        /*kv_split_size=*/1,
+        /*share_within_group=*/true);
+    EXPECT_EQ(unlimited.per_pool_bytes, 0);
+
+    const NodeHostPoolBudget uneven = resolve_node_host_pool_budget(
+        /*node_budget_bytes=*/512 * kGiB,
+        /*local_world_size=*/6,
+        /*world_size=*/12,
+        /*dp_size=*/3,
+        /*kv_split_size=*/1,
+        /*share_within_group=*/true);
+    EXPECT_EQ(uneven.ranks_per_pool, 4);
+    EXPECT_EQ(uneven.local_pools, 2);
+    EXPECT_EQ(uneven.per_pool_bytes, 256 * kGiB);
+  }
+  {
+    SCOPED_TRACE("hybrid_prefill_accounts_for_private_linear_state_per_rank");
+    ModelArgs args;
+    args.model_type("glm5_next")
+        .n_layers(8)
+        .full_attention_interval(4)
+        .enable_mla(true)
+        .kv_lora_rank(512)
+        .qk_rope_head_dim(0)
+        .head_dim(128)
+        .linear_num_key_heads(4)
+        .linear_num_value_heads(4)
+        .linear_key_head_dim(128)
+        .linear_value_head_dim(128)
+        .linear_conv_kernel_dim(4)
+        .index_n_heads(32)
+        .index_head_dim(128)
+        .index_kpool(4)
+        .index_kpool_compress(true)
+        .index_kpool_always_select_tail(true);
+    KVCacheEstimateOptions options = make_estimate_options();
+    options.dtype = torch::kBFloat16;
+    options.block_size = 128;
+    options.cache_size_in_bytes = 512LL << 20;
+    options.max_linear_state_cache_slots = 4;
+    options.prefill_layerwise_reuse_window = 4;
+    options.prefill_layerwise_ranks_per_pool = 4;
+    options.prefill_layerwise_host_memory_bytes = 0;
+
+    const KVCacheCapacity base = estimate_kv_cache_capacity(args, options);
+    const int64_t full_block_bytes =
+        base.num_full_attention_layers() *
+            (base.block_size() * base.slot_size()) +
+        base.num_indexer_layers() * base.index_block_size();
+    const int64_t pool_state_bytes =
+        base.num_linear_state_blocks() *
+        (4 * base.num_linear_attention_layers() * base.linear_slot_size() +
+         base.num_indexer_layers() * base.kpool_tail_slot_size());
+    const int64_t alignment_headroom =
+        (base.num_full_attention_layers() +
+         4 * base.num_linear_attention_layers()) *
+        4 * host_page_size();
+    options.prefill_layerwise_host_memory_bytes =
+        alignment_headroom + pool_state_bytes + 5 * full_block_bytes;
+    const KVCacheCapacity capped = estimate_kv_cache_capacity(args, options);
+    EXPECT_EQ(capped.n_blocks(), 5);
+  }
+}
 }  // namespace xllm

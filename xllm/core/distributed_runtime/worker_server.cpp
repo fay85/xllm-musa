@@ -238,8 +238,13 @@ void WorkerServer::create_server(const runtime::Options& options,
   proto::AddressInfo addr_info;
   addr_info.set_address(worker_server_addr);
   addr_info.set_global_rank(worker_global_rank);
+  const bool needs_npu_host_kv_pool =
+      Platform::is_npu() &&
+      (KVCacheConfig::get_instance().prefill_layerwise_reuse_window() > 0 ||
+       KVCacheConfig::get_instance().decode_dsa_host_memory_gb() > 0);
   std::optional<HostCacheRankRegistration> host_cache_registration;
-  if (options.host_cache_enabled() && worker_type != WorkerType::ENCODER) {
+  if (worker_type != WorkerType::ENCODER &&
+      (options.host_cache_enabled() || needs_npu_host_kv_pool)) {
     addr_info.set_host_cache_shm_domain(detect_host_cache_shm_domain());
     host_cache_registration.emplace(master_node_addr, worker_global_rank);
   }
@@ -264,8 +269,8 @@ void WorkerServer::create_server(const runtime::Options& options,
         ep_size);
     comm = std::move(dit_comm);
   } else {
-    // Layerwise Prefill shares a Host pool among compatible local ranks
-    // within each DP replica's TP x CP group.
+    // Layerwise Prefill and Decode DSA Host KV share a Host pool among
+    // compatible local ranks within each DP replica's TP x CP group.
     const bool needs_tp_cp_group =
         (worker_type == WorkerType::ENCODER
              ? world_size > dp_size
@@ -274,8 +279,7 @@ void WorkerServer::create_server(const runtime::Options& options,
          options.enable_speculative_decode() &&
          SpeculativeConfig::is_block_diffusion_algorithm(
              options.speculative_algorithm())) ||
-        (Platform::is_npu() &&
-         KVCacheConfig::get_instance().prefill_layerwise_reuse_window() > 0);
+        needs_npu_host_kv_pool;
     auto common_comm = std::make_unique<CollectiveCommunicator>(
         worker_global_rank,
         world_size,

@@ -92,16 +92,20 @@ DEFINE_int32(
 
 DEFINE_double(prefill_layerwise_host_memory_gb,
               0.0,
-              "Cap in GiB on the Prefill layerwise Host KV data pool visible "
-              "to each worker when prefill_layerwise_reuse_window is positive. "
-              "Zero sizes the pool to the block count allowed by the Device "
-              "KV budget and skips the Host cap.");
+              "Per-node cap in GiB on the Prefill layerwise Host KV data pools "
+              "when prefill_layerwise_reuse_window is positive, divided evenly "
+              "across the node's independent Host pools (shared within each "
+              "local TP/CP group per KV split). Zero sizes each pool to the "
+              "block count allowed by the Device KV budget and skips the Host "
+              "cap.");
 
 DEFINE_double(decode_dsa_host_memory_gb,
               0.0,
-              "Host memory budget in GiB per Decode rank for Python GLM DSA "
-              "latent and RoPE KV with PD PUSH. Must fit an int64 byte count. "
-              "Zero uses the Device cache.");
+              "Per-node Host memory budget in GiB for Python GLM DSA Decode "
+              "latent and RoPE KV with PD PUSH, divided evenly across the "
+              "node's independent Host pools (shared within each local TP "
+              "group). Must fit an int64 byte count. Zero uses the Device "
+              "cache.");
 
 DEFINE_uint32(xxh3_128bits_seed, 1024, "Default XXH3 128-bits hash seed.");
 

@@ -15,18 +15,14 @@ limitations under the License.
 
 #include "framework/kv_cache/prefill_layerwise_kv_cache.h"
 
-#include <fcntl.h>
 #include <folly/ScopeGuard.h>
 #include <pthread.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -41,11 +37,6 @@ limitations under the License.
 #include "framework/parallel_state/process_group.h"
 #include "platform/device.h"
 #include "util/threadpool.h"
-#if defined(USE_NPU)
-#include <c10/core/DeviceGuard.h>
-
-#include "platform/npu/npu_host_registration.h"
-#endif
 
 namespace xllm {
 namespace {
@@ -100,18 +91,6 @@ int64_t page_aligned_bytes(int64_t bytes) {
 }
 
 int64_t align8(int64_t offset) { return (offset + 7) & ~int64_t{7}; }
-
-torch::Tensor gather_host_metadata(ProcessGroup& group,
-                                   const torch::Tensor& metadata) {
-  const torch::Tensor result =
-      group.allgather_base_sync(metadata.to(group.device()))
-          .to(torch::kCPU)
-          .contiguous();
-  CHECK_EQ(result.dim(), 2);
-  CHECK_EQ(result.size(0), group.world_size());
-  CHECK_EQ(result.size(1), metadata.numel());
-  return result;
-}
 
 class HostBatchLock final {
  public:
@@ -367,62 +346,6 @@ SharedControlLayout compute_shared_control_layout(int32_t rank_count,
 
 }  // namespace
 
-class PrefillLayerwiseHostPool::Mapping final {
- public:
-  Mapping(int32_t descriptor, int64_t bytes, const torch::Device& device)
-      : descriptor_(descriptor), bytes_(bytes), device_(device) {
-    data_ = mmap(
-        nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor_, 0);
-    PCHECK(data_ != MAP_FAILED) << "Cannot map Prefill Host KV region";
-  }
-
-  ~Mapping() {
-#if defined(USE_NPU)
-    if (!pinned_.empty()) {
-      const c10::DeviceGuard guard(device_);
-      for (void* address : pinned_) {
-        CHECK_EQ(aclrtHostUnregister(address), ACL_SUCCESS)
-            << "Cannot unregister Prefill Host KV region";
-      }
-    }
-#endif
-    PCHECK(munmap(data_, bytes_) == 0);
-    close(descriptor_);
-  }
-
-  void* at(int64_t offset) const { return static_cast<char*>(data_) + offset; }
-
-  void pin(int64_t offset, int64_t bytes, bool prefault) {
-#if defined(USE_NPU)
-    if (!device_.is_cpu()) {
-      const c10::DeviceGuard guard(device_);
-      void* address = at(offset);
-      if (prefault) {
-        prefault_host_pages(address, static_cast<size_t>(bytes));
-      }
-      PCHECK(mlock(address, bytes) == 0) << "Cannot lock Prefill Host KV pages";
-      void* mapped = nullptr;
-      CHECK_EQ(
-          aclrtHostRegister(address, bytes, ACL_HOST_REGISTER_MAPPED, &mapped),
-          ACL_SUCCESS)
-          << "Cannot register Prefill Host KV pages, bytes=" << bytes;
-      pinned_.emplace_back(address);
-    }
-#else
-    static_cast<void>(offset);
-    static_cast<void>(bytes);
-    static_cast<void>(prefault);
-#endif
-  }
-
- private:
-  const int32_t descriptor_;
-  const int64_t bytes_;
-  const torch::Device device_;
-  void* data_ = nullptr;
-  std::vector<void*> pinned_;
-};
-
 PrefillLayerwiseHostPool::PrefillLayerwiseHostPool(ProcessGroup* process_group)
     : process_group_(process_group) {}
 
@@ -483,10 +406,9 @@ void PrefillLayerwiseHostPool::initialize(
     shared_layer_ordinal_ = std::move(shared_layer_ordinal);
     CHECK_EQ(layer_is_linear_.size(), static_cast<size_t>(layers_));
     CHECK_EQ(shared_layer_ordinal_.size(), static_cast<size_t>(layers_));
-    int32_t descriptor = -1;
     int64_t control_bytes = 0;
     SharedControlLayout control_layout;
-    int32_t leader = -1;
+    LocalHostCohort cohort;
     int64_t shared_aligned_bytes = 0;
     int64_t shared_unaligned_bytes = 0;
     int64_t private_aligned_bytes = 0;
@@ -523,46 +445,15 @@ void PrefillLayerwiseHostPool::initialize(
       }
     }
     if (process_group_ != nullptr) {
-      ProcessGroup& group = *process_group_;
-      std::ifstream boot_file("/proc/sys/kernel/random/boot_id");
-      std::string boot_id;
-      CHECK(std::getline(boot_file, boot_id) && !boot_id.empty());
-      struct stat pid_namespace{};
-      PCHECK(stat("/proc/self/ns/pid", &pid_namespace) == 0);
-      const int64_t host_tag =
-          static_cast<int64_t>(std::hash<std::string>{}(boot_id));
-      const int64_t namespace_tag = static_cast<int64_t>(pid_namespace.st_ino);
       const int64_t layout_tag =
           static_cast<int64_t>(std::hash<std::string>{}(layout.str()));
-      const auto integer = torch::TensorOptions().dtype(torch::kInt64);
-      const auto info = gather_host_metadata(
-          group,
-          torch::tensor({host_tag,
-                         namespace_tag,
-                         layout_tag,
-                         shared_aligned_bytes,
-                         static_cast<int64_t>(kv_split_rank)},
-                        integer));
-      const auto ranks = info.accessor<int64_t, 2>();
-      rank_count_ = 0;
-      for (int32_t index = 0; index < group.world_size(); ++index) {
-        if (ranks[index][0] != host_tag || ranks[index][1] != namespace_tag ||
-            ranks[index][4] != kv_split_rank) {
-          continue;
-        }
-        CHECK(ranks[index][2] == layout_tag &&
-              ranks[index][3] == shared_aligned_bytes)
-            << "Inconsistent Prefill Host KV layout on local rank " << index;
-        if (leader < 0) {
-          leader = index;
-        }
-        if (index == group.rank()) {
-          local_rank_ = rank_count_;
-        }
-        ++rank_count_;
-      }
-      CHECK_GE(leader, 0);
-      CHECK_GT(rank_count_, 0);
+      cohort = discover_local_host_cohort(*process_group_,
+                                          layout_tag,
+                                          shared_aligned_bytes,
+                                          static_cast<int64_t>(kv_split_rank),
+                                          "Prefill Host KV");
+      rank_count_ = cohort.rank_count;
+      local_rank_ = cohort.local_rank;
       if (shared()) {
         control_layout = compute_shared_control_layout(
             rank_count_,
@@ -574,14 +465,15 @@ void PrefillLayerwiseHostPool::initialize(
         control_bytes = control_layout.total_control_bytes;
       }
     }
-    const bool owner = !shared() || process_group_->rank() == leader;
+    const bool owner = cohort.is_owner;
     const int64_t shared_host_data_bytes = shared() || !device.is_cpu()
                                                ? shared_aligned_bytes
                                                : shared_unaligned_bytes;
     const int64_t private_host_data_bytes =
         device.is_cpu() ? private_unaligned_bytes : private_aligned_bytes;
+    const int64_t pool_ranks = shared() ? rank_count_ : 1;
     const int64_t total_host_bytes =
-        shared_host_data_bytes + private_host_data_bytes;
+        shared_host_data_bytes + pool_ranks * private_host_data_bytes;
     CHECK_LE(control_bytes,
              std::numeric_limits<int64_t>::max() - shared_host_data_bytes);
     const int64_t mapping_bytes = control_bytes + shared_host_data_bytes;
@@ -589,48 +481,27 @@ void PrefillLayerwiseHostPool::initialize(
               << ", linear_slots=" << linear_slots_
               << ", shared_host_bytes=" << shared_host_data_bytes
               << ", private_host_bytes=" << private_host_data_bytes
-              << ", host_data_bytes=" << total_host_bytes
+              << ", pool_host_bytes=" << total_host_bytes
               << ", control_bytes=" << control_bytes
               << ", host_cap_bytes=" << host_memory_bytes
-              << ", local_host_ranks=" << rank_count_
+              << ", local_host_ranks=" << pool_ranks
               << ", kv_split_rank=" << kv_split_rank;
     CHECK(host_memory_bytes == 0 || total_host_bytes <= host_memory_bytes)
-        << "Prefill layerwise Host cache requires " << total_host_bytes
+        << "Prefill layerwise Host cache pool requires " << total_host_bytes
         << " bytes for " << blocks_ << " blocks and " << linear_slots_
-        << " linear slots, exceeding the configured " << host_memory_bytes
-        << " byte cap.";
+        << " linear slots across " << pool_ranks
+        << " local ranks, exceeding the configured " << host_memory_bytes
+        << " byte per-pool cap.";
     if (process_group_ != nullptr) {
-      ProcessGroup& group = *process_group_;
-      const auto integer = torch::TensorOptions().dtype(torch::kInt64);
-      struct stat identity{};
-      if (shared() && owner) {
-        descriptor = memfd_create("xllm-prefill-host-kv", MFD_CLOEXEC);
-        PCHECK(descriptor >= 0) << "Cannot create shared Prefill Host KV";
-        PCHECK(ftruncate(descriptor, mapping_bytes) == 0);
-        PCHECK(fstat(descriptor, &identity) == 0);
-      }
-      const auto locations = gather_host_metadata(
-          group,
-          torch::tensor({static_cast<int64_t>(getpid()),
-                         static_cast<int64_t>(descriptor),
-                         static_cast<int64_t>(identity.st_dev),
-                         static_cast<int64_t>(identity.st_ino)},
-                        integer));
-      if (shared() && !owner) {
-        const auto leader_info = locations.accessor<int64_t, 2>()[leader];
-        const std::string path = "/proc/" + std::to_string(leader_info[0]) +
-                                 "/fd/" + std::to_string(leader_info[1]);
-        descriptor = open(path.c_str(), O_RDWR | O_CLOEXEC);
-        PCHECK(descriptor >= 0) << "Cannot open peer Prefill Host KV: " << path;
-        PCHECK(fstat(descriptor, &identity) == 0);
-        CHECK(static_cast<int64_t>(identity.st_dev) == leader_info[2] &&
-              static_cast<int64_t>(identity.st_ino) == leader_info[3] &&
-              identity.st_size == mapping_bytes)
-            << "Prefill Host KV descriptor does not match the local leader";
-      }
+      mapping_ = open_shared_host_kv_region(*process_group_,
+                                            cohort,
+                                            mapping_bytes,
+                                            device,
+                                            "xllm-prefill-host-kv",
+                                            "Prefill Host KV");
     }
     if (shared()) {
-      mapping_ = std::make_shared<Mapping>(descriptor, mapping_bytes, device);
+      CHECK(mapping_ != nullptr);
       batch_ = static_cast<BatchState*>(mapping_->at(0));
       cohort_blocks_ = static_cast<int64_t*>(
           mapping_->at(control_layout.cohort_blocks_offset));
@@ -665,7 +536,7 @@ void PrefillLayerwiseHostPool::initialize(
       if (!tensor.defined()) {
         return {};
       }
-      if (descriptor < 0) {
+      if (mapping_ == nullptr) {
         return allocate_host_tensor(tensor, &shared_bytes_);
       }
       const int64_t size = page_aligned_bytes(tensor.nbytes());
@@ -708,7 +579,8 @@ void PrefillLayerwiseHostPool::initialize(
     CHECK_EQ(shared_bytes_, shared_host_data_bytes);
     CHECK_EQ(private_bytes_, private_host_data_bytes);
     if (process_group_ != nullptr) {
-      gather_host_metadata(*process_group_, torch::ones({1}, torch::kInt64));
+      gather_shared_host_metadata(*process_group_,
+                                  torch::ones({1}, torch::kInt64));
     }
   }
   if (!shared()) {

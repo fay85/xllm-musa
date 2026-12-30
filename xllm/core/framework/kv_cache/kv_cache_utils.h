@@ -52,6 +52,7 @@ limitations under the License.
 namespace xllm {
 
 class KVCacheShape;
+class ProcessGroup;
 #if defined(USE_MLU)
 namespace mlu {
 class MLUHostMemoryRegion;
@@ -322,10 +323,67 @@ void create_host_page_aligned_tensor(const std::vector<int64_t>& dims,
                                      torch::Tensor* tensor,
                                      HostPageAlignedRegion* region);
 
+// Co-located peer cohort discovered within a ProcessGroup (same host boot_id,
+// PID namespace, and caller-specified subgroup_id).
+struct LocalHostCohort {
+  int32_t leader = -1;
+  int32_t local_rank = 0;
+  int32_t rank_count = 1;
+  bool is_owner = true;
+
+  bool shared() const { return rank_count > 1; }
+};
+
+// Cross-process shared host memory region with optional per-slice NPU
+// mlock + aclrtHostRegister(ACL_HOST_REGISTER_MAPPED) registration.
+class SharedHostKVRegion final {
+ public:
+  SharedHostKVRegion(int32_t descriptor,
+                     int64_t bytes,
+                     const torch::Device& device);
+  ~SharedHostKVRegion();
+
+  SharedHostKVRegion(const SharedHostKVRegion&) = delete;
+  SharedHostKVRegion& operator=(const SharedHostKVRegion&) = delete;
+
+  void* at(int64_t offset) const { return static_cast<char*>(data_) + offset; }
+
+  void pin(int64_t offset, int64_t bytes, bool prefault);
+  void pin_on_device(int64_t offset,
+                     int64_t bytes,
+                     const torch::Device& device,
+                     bool prefault);
+
+ private:
+  const int32_t descriptor_;
+  const int64_t bytes_;
+  torch::Device device_;
+  void* data_ = nullptr;
+  std::vector<void*> pinned_;
+};
+
+torch::Tensor gather_shared_host_metadata(ProcessGroup& group,
+                                          const torch::Tensor& metadata);
+
+LocalHostCohort discover_local_host_cohort(ProcessGroup& group,
+                                           int64_t layout_tag,
+                                           int64_t expected_bytes,
+                                           int64_t subgroup_id,
+                                           const char* label);
+
+// Opens a shared host KV region across co-located ranks in `group`. Always
+// participates in the collective metadata exchange; returns nullptr when
+// `!cohort.shared()`.
+std::shared_ptr<SharedHostKVRegion> open_shared_host_kv_region(
+    ProcessGroup& group,
+    const LocalHostCohort& cohort,
+    int64_t mapping_bytes,
+    const torch::Device& device,
+    const char* region_name,
+    const char* label);
+
 #if defined(USE_NPU)
 aclFormat get_npu_kv_cache_format(const std::string& model_type);
-
-std::shared_ptr<KVCacheTensorAllocator> dsa_decode_host_kv_allocator();
 
 // Allocate an NPU tensor from the huge-page device allocator. The returned
 // tensor owns the ACL allocation and carries the requested NPU format.

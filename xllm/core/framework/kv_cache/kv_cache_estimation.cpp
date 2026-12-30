@@ -676,9 +676,14 @@ void init_standard_counts(const ModelArgs& model_args,
   const int64_t total_state_bytes =
       gdn_state_bytes + kpool_state_bytes + request_state_bytes;
   const bool prefill_layerwise = options.prefill_layerwise_reuse_window > 0;
-  const int64_t layers = kv_cache_cap->n_layers();
-  const int64_t host_state_bytes = gdn_state_bytes + kpool_state_bytes;
-  const int64_t alignment_headroom = layers * 4 * host_page_size();
+  const int64_t ranks_per_pool =
+      std::max<int64_t>(1, options.prefill_layerwise_ranks_per_pool);
+  const int64_t host_state_bytes =
+      ranks_per_pool * gdn_state_bytes + kpool_state_bytes;
+  const int64_t alignment_headroom =
+      (kv_cache_cap->num_full_attention_layers() +
+       ranks_per_pool * kv_cache_cap->num_linear_attention_layers()) *
+      4 * host_page_size();
   int64_t layerwise_device_block_bytes = 0;
   int64_t state_slot_bytes = total_state_bytes;
   int64_t block_cost_for_linear = full_cache_block_size_in_bytes;
@@ -1258,6 +1263,33 @@ estimate_speculative_full_attention_block_cost(
   return cost;
 }
 
+NodeHostPoolBudget resolve_node_host_pool_budget(int64_t node_budget_bytes,
+                                                 int64_t local_world_size,
+                                                 int64_t world_size,
+                                                 int64_t dp_size,
+                                                 int32_t kv_split_size,
+                                                 bool share_within_group) {
+  CHECK_GE(node_budget_bytes, 0) << "node_budget_bytes=" << node_budget_bytes;
+  CHECK_GT(local_world_size, 0) << "local_world_size=" << local_world_size;
+  CHECK_GT(world_size, 0) << "world_size=" << world_size;
+  CHECK_GT(dp_size, 0) << "dp_size=" << dp_size;
+  CHECK_GT(kv_split_size, 0) << "kv_split_size=" << kv_split_size;
+
+  int64_t ranks_per_pool = 1;
+  if (share_within_group) {
+    const int64_t group_size =
+        std::max<int64_t>(1, world_size / dp_size / kv_split_size);
+    ranks_per_pool = std::min<int64_t>(group_size, local_world_size);
+  }
+  const int64_t local_pools =
+      (local_world_size + ranks_per_pool - 1) / ranks_per_pool;
+  const int64_t per_pool_bytes =
+      node_budget_bytes > 0
+          ? std::max<int64_t>(1, node_budget_bytes / local_pools)
+          : 0;
+  return NodeHostPoolBudget{local_pools, ranks_per_pool, per_pool_bytes};
+}
+
 void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
                                   int64_t host_budget_bytes,
                                   int64_t selection_rows) {
@@ -1320,7 +1352,7 @@ void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
       .decode_dsa_selection_bytes(selection_bytes)
       .n_blocks(blocks)
       .slot_size(0);
-  LOG(INFO) << "Decode DSA Host budget: per-rank bytes=" << host_budget_bytes
+  LOG(INFO) << "Decode DSA Host budget: per-pool bytes=" << host_budget_bytes
             << ", max_host_blocks=" << host_blocks
             << ", selection_rows=" << selection_rows
             << ", selection_bytes=" << selection_bytes

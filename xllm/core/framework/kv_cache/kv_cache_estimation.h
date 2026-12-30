@@ -56,6 +56,7 @@ struct KVCacheEstimateOptions {
   int32_t layerwise_split_size = 1;
   int32_t prefill_layerwise_reuse_window = 0;
   int64_t prefill_layerwise_host_memory_bytes = 0;
+  int64_t prefill_layerwise_ranks_per_pool = 1;
   bool enable_chunked_prefill = true;
   bool enable_schedule_overlap = true;
   bool enable_disagg_pd = false;
@@ -120,6 +121,20 @@ int64_t estimate_layerwise_split_block_count(
 KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options);
+
+// Per-pool Host KV budget derived from a per-node Host budget cap.
+struct NodeHostPoolBudget {
+  int64_t local_pools = 1;
+  int64_t ranks_per_pool = 1;
+  int64_t per_pool_bytes = 0;
+};
+
+NodeHostPoolBudget resolve_node_host_pool_budget(int64_t node_budget_bytes,
+                                                 int64_t local_world_size,
+                                                 int64_t world_size,
+                                                 int64_t dp_size,
+                                                 int32_t kv_split_size,
+                                                 bool share_within_group);
 
 void apply_decode_dsa_host_budget(KVCacheCapacity& capacity,
                                   int64_t host_budget_bytes,

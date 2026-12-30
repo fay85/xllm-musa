@@ -41,6 +41,7 @@ class ModelInputParams;
 class PrefillLayerwiseForwardContext;
 class PrefillLayerwiseKVCache;
 class ProcessGroup;
+class SharedHostKVRegion;
 class ThreadPool;
 
 class PrefillLayerwiseHostPool final {
@@ -51,7 +52,6 @@ class PrefillLayerwiseHostPool final {
  private:
   friend class PrefillLayerwiseForwardContext;
   friend class PrefillLayerwiseKVCache;
-  class Mapping;
   struct CohortSlot;
   struct BatchState;
   struct EnterResult {
@@ -133,7 +133,7 @@ class PrefillLayerwiseHostPool final {
   int64_t linear_slots_ = 0;
   std::vector<char> layer_is_linear_;
   std::vector<int64_t> shared_layer_ordinal_;
-  std::shared_ptr<Mapping> mapping_;
+  std::shared_ptr<SharedHostKVRegion> mapping_;
   BatchState* batch_ = nullptr;
   std::unique_ptr<BatchState> local_batch_;
   int64_t* cohort_blocks_ = nullptr;
