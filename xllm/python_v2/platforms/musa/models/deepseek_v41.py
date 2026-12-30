@@ -412,6 +412,9 @@ class DeepseekV41DecoderLayer(nn.Module):
     _fused_ar_max_m: int = 0
     _cross_layer_norm: bool = False
     _mhc_meta_overlap: bool = False
+    _bf16_prefill: bool = False
+    _tail_meta: bool = False
+    _mhc_bf16_prefill_opt: bool = False
     _tail_fast_mhc_max_rows: int = 128
     _megamhc: _MegaMhcRuntime | None = None
 
@@ -467,6 +470,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and cfg.hidden_size == 5120
         )
         self._tail_fast_mhc_max_rows = 1024
+        self._mhc_bf16_prefill_opt = parse_bool_env("XLLM_DSV41_PYV2_MHC_BF16_PREFILL", True)
         self._mhc_directory = ""
         if self._bf16_prefill or self._tail_meta:
             self._mhc_directory = os.getenv("XLLM_DSV41_MATE_MHC_DIR", "")
@@ -513,6 +517,60 @@ class DeepseekV41DecoderLayer(nn.Module):
             return ops.deepseek_v41_mhc_post_fast(value, residual, post, comb)
         return _combine_hc(value, residual, post, comb)
 
+    def _can_use_bf16_rms_meta(
+        self,
+        flat: torch.Tensor,
+        bf16_weight: torch.Tensor | None,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+    ) -> bool:
+        return (
+            bf16_weight is not None
+            and flat.device.type == "musa"
+            and flat.dtype == torch.bfloat16
+            and flat.ndim == 2
+            and flat.size(0) > 0
+            and flat.size(1) % 8 == 0
+            and flat.data_ptr() % 16 == 0
+            and self.cfg.hc_mult == 4
+            and self.cfg.tp_size == 8
+            and bf16_weight.device == flat.device
+            and bf16_weight.dtype == torch.bfloat16
+            and bf16_weight.ndim == 2
+            and bf16_weight.shape == (24, flat.size(1))
+            and scale.device == flat.device
+            and scale.dtype == torch.float32
+            and scale.ndim == 1
+            and scale.size(0) == 3
+            and base.device == flat.device
+            and base.dtype == torch.float32
+            and base.ndim == 1
+            and base.size(0) == 24
+        )
+
+    def _try_bf16_rms_meta(
+        self,
+        flat: torch.Tensor,
+        bf16_weight: torch.Tensor | None,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if not self._can_use_bf16_rms_meta(flat, bf16_weight, scale, base):
+            return None
+        assert bf16_weight is not None
+        with torch.amp.autocast(device_type=flat.device.type, enabled=False):
+            raw = torch.nn.functional.linear(flat, bf16_weight)
+        if (
+            raw.ndim != 2
+            or raw.shape != (flat.size(0), 24)
+            or raw.dtype != torch.bfloat16
+            or raw.device != flat.device
+        ):
+            return None
+        return ops.deepseek_v41_mhc_bf16_rms_meta(
+            flat, raw, scale, base, self.cfg.rms_norm_eps, self.cfg.hc_sinkhorn_iters, self.cfg.hc_eps
+        )
+
     def _hc_metadata(
         self,
         residual: torch.Tensor,
@@ -538,18 +596,18 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
         # Match the per-rank row count used by early partitioned prefill.
         local_rows = residual.size(0) if partitioned else (residual.size(0) + self.cfg.tp_size - 1) // self.cfg.tp_size
-        if bf16_weight is not None and 512 <= local_rows <= 4096:
+        tried_legacy_bf16 = False
+        if not self._tail_meta and bf16_weight is not None and 512 <= local_rows <= 4096:
+            tried_legacy_bf16 = True
             flat = residual.flatten(1).contiguous()
-            raw = torch.nn.functional.linear(flat, bf16_weight)
-            return ops.deepseek_v41_mhc_bf16_rms_meta(
-                flat, raw, scale, base, self.cfg.rms_norm_eps, self.cfg.hc_sinkhorn_iters, self.cfg.hc_eps
-            )
+            if flat.device.type == "musa" and flat.data_ptr() % 16 != 0:
+                flat = flat.clone()
+            bf16_out = self._try_bf16_rms_meta(flat, bf16_weight, scale, base)
+            if bf16_out is not None:
+                return bf16_out
         # The bounded replay window (and short unpartitioned prefill) stays on every rank.
-        full_window = (
-            not is_spec_verify
-            and not partitioned
-            and 0 < residual.size(0) <= (self._tail_fast_mhc_max_rows if self._tail_meta else 128)
-        )
+        full_window_cap = self._tail_fast_mhc_max_rows if self._tail_meta else 128
+        full_window = not is_spec_verify and not partitioned and 0 < residual.size(0) <= full_window_cap
         if self._mhc_directory and ((partitioned and 8 < local_rows < 512) or full_window):
             return ops.deepseek_v41_mhc_prenorm_meta(
                 residual.flatten(1).contiguous(),
@@ -561,9 +619,29 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.cfg.hc_sinkhorn_iters,
                 self.cfg.hc_eps,
             )
+        if (
+            self._mhc_bf16_prefill_opt
+            and not tried_legacy_bf16
+            and not is_spec_verify
+            and not partitioned
+            and (self._bf16_prefill or self._tail_meta)
+            and bf16_weight is not None
+            and residual.size(0) > full_window_cap
+        ):
+            flat = residual.flatten(1).contiguous()
+            bf16_out = self._try_bf16_rms_meta(flat, bf16_weight, scale, base)
+            if bf16_out is not None:
+                if "MHC_BF16_PREFILL" not in _LOGGED_OVERLAP_MARKERS:
+                    _LOGGED_OVERLAP_MARKERS.add("MHC_BF16_PREFILL")
+                    logger.info(
+                        f"V41_PY_MHC_BF16_PREFILL_ACTIVE layer={self.layer_id} "
+                        f"rows={residual.size(0)} partitioned={partitioned} tail={self._tail_meta}"
+                    )
+                return bf16_out
         flat = residual.flatten(1).float()
         norm = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + self.cfg.rms_norm_eps)
-        mixes = torch.nn.functional.linear(flat, weight) * norm
+        with torch.amp.autocast(device_type=flat.device.type, enabled=False):
+            mixes = torch.nn.functional.linear(flat, weight) * norm
         count, eps = self.cfg.hc_mult, self.cfg.hc_eps
         if residual.device.type == "musa":
             return ops.deepseek_v4_hc_pre_metadata(mixes, scale, base, count, self.cfg.hc_sinkhorn_iters, eps)
@@ -2024,15 +2102,16 @@ class DeepseekV41ForCausalLM(PyModelBase):
                     continue
                 getattr(layer, f"hc_{part}_{term}").data.copy_(tensor.to(torch.float32))
                 loaded += 1
-            if layer._bf16_prefill or layer._wmma_max_rows > 0:
+            bind_bf16 = layer._bf16_prefill or (layer._mhc_bf16_prefill_opt and layer._tail_meta)
+            if bind_bf16 or layer._wmma_max_rows > 0:
                 fn = getattr(layer, f"hc_{part}_fn").detach().bfloat16()
                 if layer._wmma_max_rows > 0:
                     # The verify kernel reads a full 32-row tile. Only 24 rows are learned.
                     wmma = torch.nn.functional.pad(fn, (0, 0, 0, 8)).contiguous()
                     setattr(layer, f"hc_{part}_wmma", wmma)
-                    if layer._bf16_prefill:
+                    if bind_bf16:
                         setattr(layer, f"hc_{part}_bf16", wmma[: fn.size(0)])
-                elif layer._bf16_prefill:
+                elif bind_bf16:
                     setattr(layer, f"hc_{part}_bf16", fn)
         moe_loaded, moe_missing = layer.moe.load_weights(state_dicts)
         loaded += moe_loaded
