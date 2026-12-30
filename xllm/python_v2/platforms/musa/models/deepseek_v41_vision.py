@@ -723,8 +723,17 @@ class DeepseekV41Vision(nn.Module):
         device = self.image_start.device
         dtype = self.image_start.dtype
         height, width = grids[0]
-        ratio = self.cfg.downsample_ratio
-        out_rows = ((height + ratio - 1) // ratio) * ((width + ratio - 1) // ratio)
+        use_graph = (
+            isinstance(device, torch.device)
+            and device.type == "musa"
+            and dtype == torch.bfloat16
+            and hasattr(self, "_vit_graphs")
+            and hasattr(self, "cfg")
+        )
+        out_rows = 0
+        if use_graph or out_dst is not None:
+            ratio = self.cfg.downsample_ratio
+            out_rows = ((height + ratio - 1) // ratio) * ((width + ratio - 1) // ratio)
         num_imgs = len(grids)
         if num_imgs >= 2 and device.type == "musa" and "MK_VIT_BATCH_MULTI_IMG" not in _LOGGED_VISION_MARKERS:
             _LOGGED_VISION_MARKERS.add("MK_VIT_BATCH_MULTI_IMG")
@@ -737,7 +746,7 @@ class DeepseekV41Vision(nn.Module):
             chunk_dst = (
                 out_dst[start * out_rows : end * out_rows] if out_dst is not None else None
             )
-            if device.type == "musa" and dtype == torch.bfloat16:
+            if use_graph:
                 aligned_cat = self._encode_and_align_uniform_graph(
                     patches, start, end, height, width, out_dst=chunk_dst
                 )
