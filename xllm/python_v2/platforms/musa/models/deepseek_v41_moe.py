@@ -20,8 +20,9 @@ import inspect
 import math
 import os
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -256,6 +257,8 @@ class DeepseekV41MoE(nn.Module):
     _fp4_fuse_max_rows: int = 16384
     _fp4_compact_max_rows: int = 8192
     _fp4_tail_compact: bool = True
+    _eplb_state: Any = None
+    _eplb_profile: bool = False
 
     def __init__(
         self,
@@ -330,6 +333,8 @@ class DeepseekV41MoE(nn.Module):
         self._w9w_zero_sync_prefill_max_rows = 3072
         self._fused_w4a8_ar_mhc = device.type == "musa" and cfg.ep_size == 8 and cfg.tp_size == 8
         self._fused_w4a8_ar_max_m = MAX_FUSED_MHC_ROWS
+        self._eplb_state = None
+        self._eplb_profile = False
         self._has_prewarm_zero_ids = _xllm_op_available("deepseek_v41_w4a8_prewarm_zero_ids")
         self._has_pack_fp8_gate_u8 = _xllm_op_available("deepseek_v41_prefill_pack_fp8_gate_u8")
         self._has_unpack_fp8_gate_u8 = _xllm_op_available("deepseek_v41_prefill_unpack_fp8_gate_u8")
@@ -340,13 +345,25 @@ class DeepseekV41MoE(nn.Module):
         self._has_swiglu_rowwise_fp8_pad16 = _xllm_op_available("deepseek_v41_mk_swiglu_rowwise_fp8_pad16")
         intermediate = cfg.moe_intermediate_size
         hidden = cfg.hidden_size
+        eplb_extra = 0
+        if device.type == "musa" and cfg.ep_size == 8 and cfg.n_routed_experts == 384:
+            from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import eplb_prealloc_extra_slots
+
+            eplb_extra = eplb_prealloc_extra_slots(
+                ep_size=cfg.ep_size,
+                n_routed_experts=cfg.n_routed_experts,
+                experts_per_rank=self.experts_per_rank,
+                layer_id=layer_id,
+                device=device,
+            )
+        alloc_experts = self.experts_per_rank + eplb_extra
         # MT packs two signed INT4 values per byte. Ordinary FP32 checkpoint
         # scales are cast to BF16, with one value per 128 original K channels.
         for name, rows, columns in (("gate_up", 2 * intermediate, hidden), ("down", hidden, intermediate)):
             self.register_parameter(
                 f"expert_{name}",
                 nn.Parameter(
-                    torch.empty(self.experts_per_rank, rows, columns // 2, dtype=torch.int8, device=device),
+                    torch.empty(alloc_experts, rows, columns // 2, dtype=torch.int8, device=device),
                     requires_grad=False,
                 ),
             )
@@ -377,7 +394,7 @@ class DeepseekV41MoE(nn.Module):
             and device.type == "musa"
             and torch.musa.get_device_capability(device) == (3, 1)
         ):
-            self._shared_max_rows = 256
+            self._shared_max_rows = 408
         self._shared_overlap = self._shared_max_rows > 0
         self.register_buffer("_shared_w13_local", None, persistent=False)
         self.register_buffer("_shared_w2_local", None, persistent=False)
@@ -449,6 +466,8 @@ class DeepseekV41MoE(nn.Module):
         self._is_native_fp4 = False
         self._fp4_blk8 = False
         self._w9p_blk8 = False
+        self._eplb_state = None
+        self._eplb_profile = False
         self._common_gather_scale = None
         probe_expert = self.cfg.ep_rank if self._strided_experts else self.first_expert
         probe_name = f"{prefix}ffn.experts.{probe_expert}.w1"
@@ -465,6 +484,8 @@ class DeepseekV41MoE(nn.Module):
         if use_native_fp4:
             intermediate = self.cfg.moe_intermediate_size
             hidden = self.cfg.hidden_size
+            e_base = self.experts_per_rank
+            e_alloc = max(e_base, int(self.expert_gate_up.shape[0]))
             # Reclaim unused W4A8 BF16 scale buffers before allocating FP4 scales.
             for scale_param in ("expert_gate_up_scale", "expert_down_scale"):
                 old = getattr(self, scale_param)
@@ -474,18 +495,25 @@ class DeepseekV41MoE(nn.Module):
                         nn.Parameter(torch.empty(0, dtype=old.dtype, device=old.device), requires_grad=False),
                     )
             self.expert_gate_up_res = torch.empty(
-                self.experts_per_rank, 2 * intermediate, hidden // FP4_WEIGHT_GROUP, dtype=torch.uint8, device=self.device
+                e_alloc, 2 * intermediate, hidden // FP4_WEIGHT_GROUP, dtype=torch.uint8, device=self.device
             )
             self.expert_gate_up_epi = torch.empty(
-                self.experts_per_rank, 2 * intermediate, dtype=torch.float32, device=self.device
+                e_alloc, 2 * intermediate, dtype=torch.float32, device=self.device
             )
             self.expert_down_res = torch.empty(
-                self.experts_per_rank, hidden, intermediate // FP4_WEIGHT_GROUP, dtype=torch.uint8, device=self.device
+                e_alloc, hidden, intermediate // FP4_WEIGHT_GROUP, dtype=torch.uint8, device=self.device
             )
             self.expert_down_epi = torch.empty(
-                self.experts_per_rank, hidden, dtype=torch.float32, device=self.device
+                e_alloc, hidden, dtype=torch.float32, device=self.device
             )
-            for index in range(self.experts_per_rank):
+            if e_alloc > e_base:
+                self.expert_gate_up.data[e_base:].zero_()
+                self.expert_gate_up_res[e_base:].fill_(127)
+                self.expert_gate_up_epi[e_base:].zero_()
+                self.expert_down.data[e_base:].zero_()
+                self.expert_down_res[e_base:].fill_(127)
+                self.expert_down_epi[e_base:].zero_()
+            for index in range(e_base):
                 expert = self.first_expert + index
                 if self._strided_experts:
                     expert = index * self.cfg.ep_size + self.cfg.ep_rank
@@ -524,6 +552,16 @@ class DeepseekV41MoE(nn.Module):
                     epi_out.copy_(epi_cpu)
                     loaded += 2
         else:
+            if int(self.expert_gate_up.shape[0]) != self.experts_per_rank:
+                self.register_parameter(
+                    "expert_gate_up",
+                    nn.Parameter(self.expert_gate_up.data[: self.experts_per_rank].contiguous(), requires_grad=False),
+                )
+            if int(self.expert_down.shape[0]) != self.experts_per_rank:
+                self.register_parameter(
+                    "expert_down",
+                    nn.Parameter(self.expert_down.data[: self.experts_per_rank].contiguous(), requires_grad=False),
+                )
             for index in range(self.experts_per_rank):
                 expert = self.first_expert + index
                 if self._strided_experts:
@@ -630,6 +668,17 @@ class DeepseekV41MoE(nn.Module):
                         ops.deepseek_v41_fp4_v2_warmup(
                             self.expert_gate_up, self._fp4_down_input_scale, self._fp4_gu_so, self._fp4_dn_so
                         )
+                    from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import (
+                        eplb_profile_dir,
+                        register_eplb_layer_after_loading,
+                    )
+
+                    self._eplb_profile = (
+                        bool(eplb_profile_dir())
+                        and self.cfg.n_routed_experts == 384
+                        and self.cfg.ep_size == 8
+                    )
+                    register_eplb_layer_after_loading(self)
                 if self.layer_id == 0 and self.cfg.tp_rank == 0:
                     logger.info(
                         f"V41_PY_NATIVE_FP4_LOADED E={self.experts_per_rank} strided={int(self._strided_experts)} "
@@ -840,8 +889,13 @@ class DeepseekV41MoE(nn.Module):
         output_bf16: bool,
         output_row_align: int = 1,
     ) -> torch.Tensor:
+        eplb_state = getattr(self, "_eplb_state", None)
+        if eplb_state is not None:
+            expert_ids = eplb_state.remap_and_count(expert_ids, is_decode=False, do_count=True)
         if input_tensor.device.type != "musa":
-            out = self._forward_fp4_cpu_reference(input_tensor, expert_ids, route_weights, output_bf16=output_bf16)
+            out = self._forward_fp4_cpu_reference(
+                input_tensor, expert_ids, route_weights, output_bf16=output_bf16, already_remapped=True
+            )
             if output_row_align > 1 and out.size(0) > 0:
                 aligned = ((out.size(0) + output_row_align - 1) // output_row_align) * output_row_align
                 if aligned > out.size(0):
@@ -933,6 +987,10 @@ class DeepseekV41MoE(nn.Module):
             scores, experts = shard.gather(packed).chunk(2, dim=1)
             route_weights = scores.contiguous().view(torch.float32)
             expert_ids = experts.long().contiguous()
+        do_prof = getattr(self, "_eplb_profile", False) and hidden.device.type == "musa" and rows >= 1024
+        if do_prof:
+            torch.musa.synchronize(hidden.device)
+            t_moe0 = time.perf_counter()
         routed = self._forward_fp4_prefill_auto(
             routed_input,
             expert_ids,
@@ -940,13 +998,41 @@ class DeepseekV41MoE(nn.Module):
             output_bf16=self._prefill_bf16_reduce,
             output_row_align=rs_row_align,
         )
+        if do_prof:
+            torch.musa.synchronize(hidden.device)
+            moe_ms = (time.perf_counter() - t_moe0) * 1000.0
+            t_rs0 = time.perf_counter()
         if self._prefill_bf16_reduce:
-            return self._reduce_prefill(routed, hidden, shard)
-        if routed.size(0) > rows:
-            routed = routed[:rows]
-        if self.cfg.ep_size > 1:
-            reduce_moe_ep(routed)
-        return (shard.select(routed) + self._shared_expert(hidden)).to(hidden.dtype)
+            out = self._reduce_prefill(routed, hidden, shard)
+        else:
+            if routed.size(0) > rows:
+                routed = routed[:rows]
+            if self.cfg.ep_size > 1:
+                reduce_moe_ep(routed)
+            out = (shard.select(routed) + self._shared_expert(hidden)).to(hidden.dtype)
+        if do_prof:
+            torch.musa.synchronize(hidden.device)
+            rs_ms = (time.perf_counter() - t_rs0) * 1000.0
+            from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+            get_eplb_manager().record_profile_step(
+                layer_id=self.layer_id,
+                ep_rank=self.cfg.ep_rank,
+                ep_size=self.cfg.ep_size,
+                e_phys=self.experts_per_rank,
+                G=self.cfg.n_routed_experts,
+                expert_ids=expert_ids,
+                is_prefill=True,
+                moe_ms=moe_ms,
+                rs_ms=rs_ms,
+            )
+        if getattr(self, "_eplb_state", None) is not None:
+            from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+            get_eplb_manager().on_layer_complete(
+                self.layer_id, rows, is_prefill_wide=True, device=hidden.device
+            )
+        return out
 
     def _forward_fp4_cpu_reference(
         self,
@@ -955,9 +1041,13 @@ class DeepseekV41MoE(nn.Module):
         route_weights: torch.Tensor,
         *,
         output_bf16: bool,
+        already_remapped: bool = False,
     ) -> torch.Tensor:
         assert self.expert_gate_up_res is not None and self.expert_gate_up_epi is not None
         assert self.expert_down_res is not None and self.expert_down_epi is not None
+        eplb_state = getattr(self, "_eplb_state", None)
+        if eplb_state is not None and not already_remapped:
+            expert_ids = eplb_state.remap_and_count(expert_ids, is_decode=True, do_count=True)
         rows, width = hidden.shape
         out = torch.zeros((rows, width), dtype=torch.float32, device=hidden.device)
         x_f32 = hidden.float()
@@ -1021,8 +1111,13 @@ class DeepseekV41MoE(nn.Module):
             raise RuntimeError("DSV4.1 expert checkpoint weights and scales must be loaded")
         if rows > W4A8_RAGGED_MAX_ROWS:
             raise ValueError(f"DSV4.1 MoE supports at most {W4A8_RAGGED_MAX_ROWS} rows per step")
+        is_capturing = (
+            hidden.device.type == "musa"
+            and callable(getattr(torch.musa, "is_current_stream_capturing", None))
+            and bool(torch.musa.is_current_stream_capturing())
+        )
         has_ragged_backend = self._has_ragged_backend(rows, hidden.device)
-        use_ragged = has_ragged_backend and rows >= self._ragged_min_rows
+        use_ragged = has_ragged_backend and rows >= self._ragged_min_rows and not is_capturing
         if rows > W4A8_PADDED_MAX_ROWS and not has_ragged_backend:
             raise RuntimeError("DSV4.1 wide MoE prefill requires XLLM_DSV41_PREFILL_RAGGED_S4FP8_DIR or FP4 MATE provider")
         rs_row_align = (shard.world if shard is not None else self.cfg.tp_size) if self._prefill_bf16_reduce else 1
@@ -1098,7 +1193,14 @@ class DeepseekV41MoE(nn.Module):
                     rs_row_align,
                 )
                 if self._prefill_bf16_reduce:
-                    return self._reduce_prefill(routed, hidden, shard)
+                    out_pf = self._reduce_prefill(routed, hidden, shard)
+                    if getattr(self, "_eplb_state", None) is not None:
+                        from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+                        get_eplb_manager().on_layer_complete(
+                            self.layer_id, rows, is_prefill_wide=(not is_spec_verify and rows >= 1024), device=hidden.device
+                        )
+                    return out_pf
                 if routed.size(0) > rows:
                     routed = routed[:rows]
                 if self.cfg.ep_size > 1:
@@ -1230,6 +1332,7 @@ class DeepseekV41MoE(nn.Module):
             expert_ids = experts.long().contiguous()
         use_w6k_nonpart = (
             self._w6k_nonpart_bf16
+            and not is_capturing
             and shard is None
             and not is_spec_verify
             and 129 <= rows <= self._w6k_nonpart_max_rows
@@ -1324,7 +1427,14 @@ class DeepseekV41MoE(nn.Module):
                         rs_row_align,
                     )
                 if self._prefill_bf16_reduce:
-                    return self._reduce_prefill(routed, hidden, shard)
+                    out_pf = self._reduce_prefill(routed, hidden, shard)
+                    if getattr(self, "_eplb_state", None) is not None:
+                        from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+                        get_eplb_manager().on_layer_complete(
+                            self.layer_id, rows, is_prefill_wide=(not is_spec_verify and rows >= 1024), device=hidden.device
+                        )
+                    return out_pf
                 if routed.size(0) > rows:
                     routed = routed[:rows]
             else:
@@ -1345,17 +1455,33 @@ class DeepseekV41MoE(nn.Module):
                 ops.deepseek_v41_bf16_add_fp32_inplace(routed, shared)
                 reduced_bf16 = _try_custom_ar_bf16(routed)
                 if reduced_bf16 is not None:
-                    return reduced_bf16
-                reduce_moe_ep(routed)
-                return routed
-            # Round the local combination and shared addition separately, then sum peers in FP32.
-            local = routed.add_(shared).float()
-            reduce_moe_ep(local)
-            return local.to(hidden.dtype)
+                    result = reduced_bf16
+                else:
+                    reduce_moe_ep(routed)
+                    result = routed
+            else:
+                # Round the local combination and shared addition separately, then sum peers in FP32.
+                local = routed.add_(shared).float()
+                reduce_moe_ep(local)
+                result = local.to(hidden.dtype)
+            if getattr(self, "_eplb_state", None) is not None:
+                from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+                get_eplb_manager().on_layer_complete(
+                    self.layer_id, rows, is_prefill_wide=(not is_spec_verify and rows >= 1024), device=hidden.device
+                )
+            return result
         if self.cfg.ep_size > 1:
             reduce_moe_ep(routed)
         # The shared expert is replicated. Add it after summing routed experts.
-        return (routed + self._shared_expert(hidden)).to(hidden.dtype)
+        result = (routed + self._shared_expert(hidden)).to(hidden.dtype)
+        if getattr(self, "_eplb_state", None) is not None:
+            from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+            get_eplb_manager().on_layer_complete(
+                self.layer_id, rows, is_prefill_wide=(not is_spec_verify and rows >= 1024), device=hidden.device
+            )
+        return result
 
     def _reduce_prefill(
         self, routed: torch.Tensor, hidden: torch.Tensor, shard: Dsv41PrefillShard | None
@@ -1444,6 +1570,21 @@ class DeepseekV41MoE(nn.Module):
         if self._is_native_fp4:
             assert self.expert_gate_up_res is not None and self.expert_gate_up_epi is not None
             assert self.expert_down_res is not None and self.expert_down_epi is not None
+            eplb_state = getattr(self, "_eplb_state", None)
+            if getattr(self, "_eplb_profile", False) and hidden.device.type == "musa":
+                from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+                get_eplb_manager().record_profile_step(
+                    layer_id=self.layer_id,
+                    ep_rank=self.cfg.ep_rank,
+                    ep_size=self.cfg.ep_size,
+                    e_phys=self.experts_per_rank,
+                    G=self.cfg.n_routed_experts,
+                    expert_ids=expert_ids,
+                    is_prefill=False,
+                )
+            if eplb_state is not None:
+                expert_ids = eplb_state.remap_and_count(expert_ids, is_decode=True, do_count=True)
             down_raw, route_rows, mapped_ids, first_e = ops.deepseek_v41_fp4_forward_raw_decode(
                 hidden.contiguous(),
                 expert_ids.contiguous(),
@@ -1609,7 +1750,7 @@ class DeepseekV41MoE(nn.Module):
             shared_local = self._run_shared_tp8(hidden)
         if before_ar_join is not None:
             before_ar_join()
-        return fused_w4a8_combine_ar_mhc(
+        res = fused_w4a8_combine_ar_mhc(
             down,
             mapped_ids,
             route_rows,
@@ -1623,6 +1764,13 @@ class DeepseekV41MoE(nn.Module):
             norm_w,
             eps,
         )
+        if getattr(self, "_eplb_state", None) is not None:
+            from xllm.python_v2.platforms.musa.models.deepseek_v41_eplb import get_eplb_manager
+
+            get_eplb_manager().on_layer_complete(
+                self.layer_id, rows, is_prefill_wide=False, device=hidden.device
+            )
+        return res
 
     def _shared_expert(self, hidden: torch.Tensor) -> torch.Tensor:
         shared_gu_fp8_t = getattr(self, "_shared_gu_fp8_t", None)
