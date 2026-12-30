@@ -275,8 +275,10 @@ SamplingParameters SamplingParameters::to(const torch::Device& device,
   params.frequency_penalties = safe_to(frequency_penalties, options, true);
   params.presence_penalties = safe_to(presence_penalties, options, true);
   params.repetition_penalties = safe_to(repetition_penalties, options, true);
-  params.temperatures = safe_to(temperatures, options, true);
-  params.top_p = safe_to(top_p, options, true);
+  // Keep temperatures and top_p in FP32 to avoid precision loss and redundant
+  // BF16-to-FP32 casts during sampling.
+  params.temperatures = safe_to(temperatures, device, true);
+  params.top_p = safe_to(top_p, device, true);
   params.top_k = safe_to(top_k, device, true);
 
   params.unique_token_ids = safe_to(unique_token_ids, device, true);

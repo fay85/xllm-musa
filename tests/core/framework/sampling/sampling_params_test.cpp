@@ -20,6 +20,10 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <cmath>
+
+#include "core/framework/sampling/logits_processor.h"
+
 namespace xllm {
 
 TEST(QueryAdmissionTest, BoundsAndLocalModelAreValidatedSeparately) {
@@ -190,6 +194,34 @@ TEST(SamplingParamsTest, TokenLookupFollowsSampleRowsAndConcatPadding) {
   SamplingParameters moved = first.to(torch::kCPU, torch::kFloat32);
   EXPECT_TRUE(moved.use_top_p_gather);
   EXPECT_TRUE(torch::equal(moved.logprob_token_ids, first.logprob_token_ids));
+}
+
+TEST(SamplingParamsTest, ToPreservesFp32TemperaturesAndTopP) {
+  RequestSamplingParam req;
+  req.temperature = 0.7F;
+  req.top_p = 0.95F;
+  req.frequency_penalty = 0.25F;
+
+  SamplingParameters params;
+  params.init({&req}, {0}, {0}, {{1}}, {{1}}, {1});
+
+  SamplingParameters moved = params.to(torch::kCPU, torch::kBFloat16);
+  ASSERT_TRUE(moved.temperatures.defined());
+  ASSERT_TRUE(moved.top_p.defined());
+  ASSERT_TRUE(moved.frequency_penalties.defined());
+  EXPECT_EQ(moved.temperatures.scalar_type(), torch::kFloat32);
+  EXPECT_EQ(moved.top_p.scalar_type(), torch::kFloat32);
+  EXPECT_EQ(moved.frequency_penalties.scalar_type(), torch::kBFloat16);
+  EXPECT_FLOAT_EQ(moved.temperatures.item<float>(), 0.7F);
+  EXPECT_FLOAT_EQ(moved.top_p.item<float>(), 0.95F);
+
+  torch::Tensor logits =
+      torch::tensor({{1.0F, 2.0F, 3.0F, 4.0F}},
+                    torch::TensorOptions().dtype(torch::kBFloat16));
+  apply_temperatures(logits, moved.temperatures);
+  apply_top_k_top_p(logits, moved.top_k, moved.top_p);
+  EXPECT_EQ(logits.scalar_type(), torch::kBFloat16);
+  EXPECT_TRUE(std::isfinite(logits.index({0, 3}).item<float>()));
 }
 
 }  // namespace xllm

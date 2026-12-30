@@ -3299,11 +3299,10 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
       non_blocking_device_upload);
   if (materialize_device_buffer) {
     auto normalize_sampling = [&](SamplingParameters& params) {
+      // Keep temperatures and top_p in FP32 to match SamplingParameters::to().
       for (torch::Tensor* tensor : {&params.frequency_penalties,
                                     &params.presence_penalties,
-                                    &params.repetition_penalties,
-                                    &params.temperatures,
-                                    &params.top_p}) {
+                                    &params.repetition_penalties}) {
         if (tensor->defined() && tensor->scalar_type() != dtype) {
           *tensor =
               tensor->to(torch::TensorOptions().device(device).dtype(dtype));
