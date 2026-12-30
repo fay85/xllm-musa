@@ -33,6 +33,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:musa/musa_pinned_staging.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_utils.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_graph_profile_registry.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_watchdog_capture_guard.h>
     $<$<BOOL:${USE_CUDA}>:cuda_profiler.h>
     $<$<OR:$<BOOL:${USE_CUDA}>,$<BOOL:${USE_DCU}>,$<BOOL:${USE_MUSA}>>:torch_profiler.h>

@@ -94,7 +94,10 @@ limitations under the License.
 #include "platform/torch_profiler.h"
 #endif
 #if defined(USE_MUSA)
+#include <musa_runtime.h>
+
 #include "core/framework/parallel_state/musa/independent_dp.h"
+#include "core/platform/musa/musa_graph_profile_registry.h"
 #include "kernels/musa/musa_ops_api.h"
 #elif defined(USE_CUDA) || defined(USE_DCU)
 #include "kernels/cuda/cuda_ops_api.h"
@@ -153,6 +156,57 @@ constexpr uint32_t TIMEOUT_S = 60;      // second
 constexpr uint32_t TIMEOUT_MS = 60000;  // millisecond
 
 namespace {
+
+#if defined(USE_MUSA)
+void reinstantiate_musa_graphs_for_profile(const Device& device) {
+  device.set_device();
+  const musaError_t sync_err = musaDeviceSynchronize();
+  if (sync_err != musaSuccess) {
+    LOG(WARNING) << "musaDeviceSynchronize before graph reinstantiation "
+                    "failed: "
+                 << musaGetErrorString(sync_err);
+  }
+
+  const size_t cpp_ok =
+      MusaGraphProfileRegistry::get_instance().reinstantiate_all();
+
+  size_t py_ok = 0;
+  size_t py_skipped = 0;
+  if (Py_IsInitialized()) {
+    try {
+      py::gil_scoped_acquire gil;
+      py::object torch_musa =
+          py::getattr(py::module_::import("torch"), "musa", py::none());
+      if (torch_musa.is_none() || !py::hasattr(torch_musa, "MUSAGraph")) {
+        torch_musa = py::module_::import("torch_musa.musa_graph");
+      }
+      if (py::hasattr(torch_musa, "MUSAGraph")) {
+        py::object musa_graph_cls = torch_musa.attr("MUSAGraph");
+        py::object instances = musa_graph_cls.attr("get_latest_instance")();
+        if (!instances.is_none()) {
+          for (py::handle inst : instances) {
+            try {
+              inst.attr("reinstantiate_graph")();
+              ++py_ok;
+            } catch (const py::error_already_set& e) {
+              ++py_skipped;
+              LOG(WARNING) << "Skipping MUSA graph reinstantiation: "
+                           << e.what();
+            }
+          }
+        }
+      }
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "Failed to reinstantiate Python MUSA graphs for "
+                      "profiling: "
+                   << e.what();
+    }
+  }
+
+  LOG(INFO) << "Reinstantiated MUSA graphs for MUPTI profiling: python="
+            << py_ok << " (skipped=" << py_skipped << "), cpp=" << cpp_ok;
+}
+#endif
 
 int64_t embedding_block_count(const KVCacheCapacity& capacity,
                               const ModelArgs& args) {
@@ -3164,8 +3218,15 @@ bool WorkerImpl::start_profile() {
   // forward pass rather than on the RPC handler thread.
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
-  threadpool_.schedule([promise = std::move(promise)]() mutable {
+  threadpool_.schedule([this, promise = std::move(promise)]() mutable {
+#if defined(USE_MUSA)
+    auto on_prepared = [this]() {
+      reinstantiate_musa_graphs_for_profile(device_);
+    };
+    promise.setValue(TorchProfiler::get_instance().start(on_prepared));
+#else
     promise.setValue(TorchProfiler::get_instance().start());
+#endif
   });
   return std::move(future).get();
 #else

@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -45,8 +46,11 @@ class TorchProfiler {
   static TorchProfiler& get_instance();
 
   // Open the Kineto collection window. Repeated calls while already running are
-  // ignored. Returns true on success (or if already running).
-  bool start();
+  // ignored. Returns true on success (or if already running). When provided,
+  // `on_prepared` is invoked right after `prepareProfiler()` and before
+  // `enableProfiler()` so backends such as MUSA can reinstantiate pre-captured
+  // graphs for MUPTI visibility without recording those calls in the trace.
+  bool start(const std::function<void()>& on_prepared = nullptr);
 
   // Close the collection window and write the Chrome trace to `profile_dir`
   // (current directory when empty). `rank` is embedded in the file name so

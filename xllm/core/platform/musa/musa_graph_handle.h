@@ -31,6 +31,7 @@ using c10::musa::MUSAStream;
 #endif
 
 #include "core/platform/graph_pool_ref.h"
+#include "core/platform/musa/musa_graph_profile_registry.h"
 #include "core/platform/musa/musa_watchdog_capture_guard.h"
 
 namespace xllm {
@@ -40,7 +41,10 @@ namespace xllm {
 class MusaGraphHandle final : public at::musa::MUSAGraph {
  public:
   MusaGraphHandle() = default;
-  ~MusaGraphHandle() { abort_capture(); }
+  ~MusaGraphHandle() {
+    MusaGraphProfileRegistry::get_instance().unregister_graph(this);
+    abort_capture();
+  }
 
   MusaGraphHandle(const MusaGraphHandle&) = delete;
   MusaGraphHandle& operator=(const MusaGraphHandle&) = delete;
@@ -80,6 +84,8 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
     GuardReleaser releaser(this);
     at::musa::MUSAGraph::capture_end();
     capture_started_ = false;
+    MusaGraphProfileRegistry::get_instance().register_graph(
+        this, [this]() { at::musa::MUSAGraph::reinstantiate_graph(); });
   }
 
   void replay() {
@@ -140,6 +146,7 @@ class MusaGraphHandle final : public at::musa::MUSAGraph {
  private:
   template <typename AllocT = c10::musa::MUSACachingAllocator::MUSAAllocator>
   void reset_impl() {
+    MusaGraphProfileRegistry::get_instance().unregister_graph(this);
     if constexpr (requires(AllocT* alloc,
                            c10::DeviceIndex dev,
                            c10::MempoolId_t id) {

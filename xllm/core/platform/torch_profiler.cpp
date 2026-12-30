@@ -73,7 +73,7 @@ TorchProfiler::~TorchProfiler() {
   }
 }
 
-bool TorchProfiler::start() {
+bool TorchProfiler::start(const std::function<void()>& on_prepared) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (running_) {
     LOG(WARNING)
@@ -91,6 +91,9 @@ bool TorchProfiler::start() {
                                     /*with_flops=*/false,
                                     /*with_modules=*/false);
     ap::prepareProfiler(config, activities);
+    if (on_prepared) {
+      on_prepared();
+    }
     ap::enableProfiler(config, activities);
   } catch (const std::exception& e) {
     LOG(ERROR) << "Failed to start torch profiler: " << e.what();

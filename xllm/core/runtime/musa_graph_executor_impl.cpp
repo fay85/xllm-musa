@@ -45,6 +45,7 @@ limitations under the License.
 #include "core/layers/musa/flashinfer_attention.h"
 #include "core/platform/cuda/device_capture_lock.h"
 #include "core/platform/device.h"
+#include "core/platform/musa/musa_graph_profile_registry.h"
 #include "core/platform/musa/musa_watchdog_capture_guard.h"
 #include "core/platform/shared_vmm_allocator.h"
 #include "core/platform/vmm_torch_allocator.h"
@@ -1299,6 +1300,8 @@ bool MusaGraph::capture(CausalLM* model,
 
     // End graph capture
     graph_.capture_end();
+    ::xllm::MusaGraphProfileRegistry::get_instance().register_graph(
+        &graph_, [this]() { graph_.reinstantiate_graph(); });
     watchdog_capture_guard.release();
     ffi_capture_stream_guard.reset();
     xllm::kernel::musa::end_ffi_alloc_replay();
@@ -1327,6 +1330,7 @@ bool MusaGraph::capture(CausalLM* model,
 }
 
 MusaGraph::~MusaGraph() {
+  ::xllm::MusaGraphProfileRegistry::get_instance().unregister_graph(&graph_);
   // Graph holders and scratch storage must outlive asynchronous replays.
   for (const auto& stream : replay_streams_) {
     stream.synchronize();
