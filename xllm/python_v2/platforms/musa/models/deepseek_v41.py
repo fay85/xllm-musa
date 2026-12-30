@@ -1157,15 +1157,17 @@ class DeepseekV41Model(nn.Module):
                     shard = state.shard
                     window = self.cfg.window_size
                     n_full = input_ids.numel()
+                    full_start = full_state.context_lengths[0] - n_full
+                    local_pos = layer_positions.narrow(0, shard.start, shard.valid)
+                    local_keys = layer.attention.compute_keys_only(
+                        local_norm.narrow(0, 0, shard.valid), local_pos, rope
+                    )
+                    all_keys = shard.gather(local_keys)
                     if cache_only:
                         selected_full = getattr(full_state, "selected_token_idxes", None)
                         if selected_full is not None and selected_full.numel() > 0:
                             raise ValueError("DSV4.1 cache_only_prefill requires empty selected_token_idxes")
-                        tail_norm = shard.gather_tail(local_norm, window)
-                        tail_pos = layer_positions[-window:]
-                        layer.attention.commit_swa_tail_only(
-                            tail_norm, tail_pos, rope, state, full_state.context_lengths[0] - window
-                        )
+                        layer.attention.commit_swa_keys(all_keys, state, full_start)
                         if "CACHE_ONLY_EARLY_EXIT_SRC" not in _LOGGED_OVERLAP_MARKERS:
                             _LOGGED_OVERLAP_MARKERS.add("CACHE_ONLY_EARLY_EXIT_SRC")
                             logger.info(
@@ -1178,16 +1180,10 @@ class DeepseekV41Model(nn.Module):
                             )
                             return empty_out, empty_aux
                         return empty_out
-                    key_keep = min(n_full, 2 * window)
                     orig_swa_floor = full_state.request_state[0].swa_floor
-                    key_start = full_state.context_lengths[0] - key_keep
-                    key_norm = shard.gather_tail(local_norm, key_keep)
-                    prepub_keys = layer.attention.compute_keys_only(
-                        key_norm, layer_positions[n_full - key_keep :], rope
-                    )
                     hidden = shard.gather_tail(hidden, window)
                     carried_pre = shard.gather_tail(carried_pre, window)
-                    carried_norm = key_norm[-window:].contiguous()
+                    carried_norm = shard.gather_tail(local_norm, window)
                     carried_attn_meta = None
                     state = state.prefill_tail(
                         window,
@@ -1203,13 +1199,13 @@ class DeepseekV41Model(nn.Module):
                         if (tail_positions.dtype == torch.int64 and tail_positions.is_contiguous())
                         else tail_positions.to(dtype=torch.int64).contiguous()
                     )
-                    prepublished_source_kv = (prepub_keys, key_start, orig_swa_floor)
+                    prepublished_source_kv = (all_keys, full_start, orig_swa_floor)
                     tail_transitioned = True
                     if "CED_TAIL_SOURCE_KV" not in _LOGGED_OVERLAP_MARKERS:
                         _LOGGED_OVERLAP_MARKERS.add("CED_TAIL_SOURCE_KV")
                         logger.info(
                             f"V41_PY_CED_TAIL_SOURCE_KV_ACTIVE layer={index} full_rows={n_full} "
-                            f"tail_rows={window} key_keep={key_keep}"
+                            f"tail_rows={window} full_start={full_start}"
                         )
                 if index == self._replay_layer and not tail_transitioned:
                     if (

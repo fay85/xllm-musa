@@ -4232,3 +4232,362 @@ def test_deepseek_v41_vision_exposes_valid_unconcatenated_input_keys() -> None:
     assert not isinstance(keys, (str, bytes, dict))
     assert tuple(keys) == ("pixel_values",)
     assert all(isinstance(k, str) for k in keys)
+
+
+def test_ced_tail_source_kv_commits_full_swa_range_for_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Layer 20 CED tail source-KV and cache-only early exit must commit all [start..context-1] SWA keys."""
+    from xllm.python_v2.model_executor.forward_context import ForwardContext, set_forward_context
+    from xllm.python_v2.platforms.musa.execution_metadatas.deepseek_v41_attention_metadata import Dsv41LayerCache
+    from xllm.python_v2.platforms.musa.models import deepseek_v41 as model_mod
+    from xllm.python_v2.platforms.musa.ops.distributed import communication
+
+    def _scatter_sim(cache_swa: torch.Tensor, table: torch.Tensor, start_pos: int, values: torch.Tensor) -> None:
+        block_rows = cache_swa.size(1)
+        table_blocks = table.size(1)
+        for i in range(values.size(0)):
+            pos = start_pos + i
+            blk = int(table[0, (pos // block_rows) % table_blocks].item())
+            if blk >= 0:
+                cache_swa[blk, pos % block_rows, 0].copy_(values[i])
+
+    # 1. _attend_request prepublished_source_kv: prefix-cache continuation (POC0080 geometry: start=25600, n_full=2512).
+    window = 128
+    block_rows = 128
+    full_start = 25600
+    n_full = 2512
+    context = full_start + n_full
+    num_blocks = (context + block_rows - 1) // block_rows
+    swa_cache = torch.full((num_blocks, block_rows, 1, 4), -1024.0, dtype=torch.bfloat16)
+    swa_table = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0)
+    all_keys = torch.arange(full_start, context, dtype=torch.bfloat16).unsqueeze(1).repeat(1, 4)
+    events: list[str] = []
+
+    def _fake_ring_read(*_args: object) -> torch.Tensor:
+        events.append("ring_read")
+        return torch.zeros((window, 4), dtype=torch.bfloat16)
+
+    def _fake_picks(
+        pos: torch.Tensor,
+        topk: torch.Tensor | None,
+        picks_start: int,
+        swa_floor: int,
+        win: int,
+        base_rows: int,
+        comp_rows: int,
+    ) -> torch.Tensor:
+        del topk, swa_floor, comp_rows
+        assert picks_start == context - window
+        assert base_rows == 2 * win
+        return (pos - (picks_start - win)).reshape(-1, 1)
+
+    def _fake_scatter(cache_swa: torch.Tensor, table: torch.Tensor, start_pos: int, values: torch.Tensor) -> None:
+        events.append(f"scatter:{start_pos}:{values.size(0)}")
+        _scatter_sim(cache_swa, table, start_pos, values)
+
+    monkeypatch.setattr(ops, "deepseek_v41_paged_ring_read", _fake_ring_read)
+    monkeypatch.setattr(ops, "deepseek_v41_swa_prefill_sparse_picks", _fake_picks)
+    monkeypatch.setattr(ops, "deepseek_v41_scatter_wide_prefill_cache_native", _fake_scatter)
+
+    target = SimpleNamespace(
+        layer_id=20,
+        source_layer=20,
+        compress_ratio=1,
+        owns_compressor=True,
+        owns_indexer=False,
+        _skip_dummy_ring_cat=True,
+        cfg=SimpleNamespace(window_size=window),
+    )
+
+    def _fake_sparse_attn(query: torch.Tensor, rows: torch.Tensor, picks: torch.Tensor) -> torch.Tensor:
+        del query
+        events.append(f"sparse_attn:{rows.size(0)}")
+        # Cache must not yet have been scattered before attention finishes.
+        assert swa_cache[full_start // block_rows, 0, 0, 0].item() == -1024.0
+        return rows[picks.flatten()]
+
+    target._sparse_attention = _fake_sparse_attn
+    compressed_keys = torch.zeros((context, 4), dtype=torch.bfloat16)
+    step = DeepseekV41AttentionStep(
+        caches=(),
+        swa_table=swa_table,
+        compressed_tables={1: swa_table},
+        query_lengths=(window,),
+        context_lengths=(context,),
+        is_spec_verify=False,
+    )
+    step.request_state[0].source_layer = 20
+    step.request_state[0].keys = compressed_keys
+    step.request_state[0].topk = torch.zeros((window, 1), dtype=torch.int32)
+    q_pos = torch.arange(context - window, context, dtype=torch.int64)
+    dummy_q = torch.zeros((window, 4), dtype=torch.bfloat16)
+    out = DeepseekV41Attention._attend_request(
+        target,
+        dummy_q,
+        dummy_q,
+        dummy_q,
+        dummy_q,
+        q_pos,
+        torch.zeros((context, 2)),
+        Dsv41LayerCache(swa_cache, None, None, None),
+        step,
+        0,
+        prepublished_source_kv=(all_keys, full_start, 0),
+    )
+    assert events == [f"sparse_attn:{2 * window + context}", f"scatter:{full_start}:{n_full}"]
+    torch.testing.assert_close(out, all_keys[-window:])
+    # Verify every single position in [full_start .. context - 1] (including prefix-hit region [25600..27855]) is committed.
+    for pos in range(full_start, context):
+        slot_val = swa_cache[pos // block_rows, pos % block_rows, 0]
+        assert not torch.equal(slot_val, torch.full_like(slot_val, -1024.0)), f"unwritten SWA slot at pos={pos}"
+        torch.testing.assert_close(slot_val, all_keys[pos - full_start])
+
+    # 2. Ring-safety when window < n_full < 2 * window and start > 0: past must be read BEFORE scattering all_keys.
+    events.clear()
+    n_short = 200
+    short_start = 9800
+    short_ctx = short_start + n_short
+    ring_table = torch.tensor([[0, 1]], dtype=torch.int32)
+    ring_cache = torch.full((2, block_rows, 1, 4), -1024.0, dtype=torch.bfloat16)
+    short_keys = torch.arange(n_short, dtype=torch.bfloat16).unsqueeze(1).repeat(1, 4)
+    monkeypatch.setattr(
+        ops,
+        "deepseek_v41_swa_prefill_sparse_picks",
+        lambda pos, _tk, ps, _fl, win, base_rows, _cr: (
+            assert_eq((ps, base_rows), (short_start, window + n_short)),
+            (pos - (ps - win)).reshape(-1, 1),
+        )[1],
+    )
+
+    def assert_eq(a: object, b: object) -> None:
+        assert a == b, f"{a!r} != {b!r}"
+
+    target._sparse_attention = lambda _q, rows, picks: (events.append("sparse_attn"), rows[picks.flatten()])[1]
+    step_short = DeepseekV41AttentionStep(
+        caches=(),
+        swa_table=ring_table,
+        compressed_tables={1: ring_table},
+        query_lengths=(window,),
+        context_lengths=(short_ctx,),
+        is_spec_verify=False,
+    )
+    step_short.request_state[0].source_layer = 20
+    step_short.request_state[0].keys = torch.zeros((short_ctx, 4), dtype=torch.bfloat16)
+    step_short.request_state[0].topk = torch.zeros((window, 1), dtype=torch.int32)
+    DeepseekV41Attention._attend_request(
+        target,
+        dummy_q,
+        dummy_q,
+        dummy_q,
+        dummy_q,
+        torch.arange(short_ctx - window, short_ctx, dtype=torch.int64),
+        torch.zeros((short_ctx, 2)),
+        Dsv41LayerCache(ring_cache, None, None, None),
+        step_short,
+        0,
+        prepublished_source_kv=(short_keys, short_start, 0),
+    )
+    assert events == ["ring_read", "sparse_attn", f"scatter:{short_start}:{n_short}"]
+
+    # 3. End-to-end DeepseekV41Model CED source-KV transition for both cache_only=True and cache_only=False
+    #    with unaligned sharded n_full (19 tokens across world=2, start=8, window=4, block_rows=4).
+    m_window = 4
+    m_block = 4
+    m_start = 8
+    m_n = 19
+    m_ctx = m_start + m_n
+    m_blocks = (m_ctx + m_block - 1) // m_block
+    cfg = SimpleNamespace(
+        vocab_size=64,
+        hidden_size=16,
+        n_layers=2,
+        window_size=m_window,
+        index_topk=4,
+        candidate_source_layer_id=-1,
+        candidate_topk_blocks=4,
+        candidate_block_size=4,
+        layers_to_capture=(1,),
+        engram_layer_ids=(),
+        hc_mult=4,
+        rms_norm_eps=1e-6,
+        tp_size=2,
+        tp_rank=1,
+        ep_size=2,
+        ep_rank=1,
+    )
+    for cache_only in (True, False):
+        m = model_mod.DeepseekV41Model.__new__(model_mod.DeepseekV41Model)
+        torch.nn.Module.__init__(m)
+        m.cfg = cfg
+        m.embed_tokens = torch.nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16)
+        torch.manual_seed(7)
+        m.embed_tokens.weight.data.normal_()
+        m.norm = model_mod.RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=torch.bfloat16, device=torch.device("cpu"))
+        m.engram = None
+        m._partition_end = 1
+        m._replay_layer = 1
+        m._ced_tail_source_kv = True
+        m._zerocopy_prefill_tail = False
+        m._has_init_mhc_hidden_pre = False
+        m._capture_layer_set = frozenset((1,))
+        m._engram_layer_set = frozenset()
+        m._last_layer_idx = 1
+        m._mk_late_cross_layer_norm = False
+        m._mk_late_l39_last1 = False
+        m._pending_verify = None
+        m._pending_tree = None
+        m._pending_unified_commit = None
+
+        l0 = model_mod.DeepseekV41DecoderLayer.__new__(model_mod.DeepseekV41DecoderLayer)
+        torch.nn.Module.__init__(l0)
+        l0.layer_id = 0
+        l0._fast_prefill_post = False
+        l0.input_norm = model_mod.RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=torch.bfloat16, device=torch.device("cpu"))
+        l0.moe = SimpleNamespace(_has_ragged_backend=lambda *_a: True, _prefill_bf16_reduce=True)
+        l0.attention = DeepseekV41Attention.__new__(DeepseekV41Attention)
+        torch.nn.Module.__init__(l0.attention)
+        l0.attention.layer_id = 0
+        l0.attention.owns_compressor = True
+        l0.attention.compress_ratio = 1
+        l0.attention.source_layer = 0
+        l0.attention.cfg = cfg
+
+        l1 = model_mod.DeepseekV41DecoderLayer.__new__(model_mod.DeepseekV41DecoderLayer)
+        torch.nn.Module.__init__(l1)
+        l1.layer_id = 1
+        l1._fast_prefill_post = False
+        l1.input_norm = model_mod.RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=torch.bfloat16, device=torch.device("cpu"))
+        l1.moe = SimpleNamespace(_has_ragged_backend=lambda *_a: True, _prefill_bf16_reduce=True)
+        l1.attention = SimpleNamespace(compress_ratio=1)
+        m.layers = torch.nn.ModuleList([l0, l1])
+
+        # Build rank-0 and rank-1 sharded tensors so tp_all_gather returns the exact full [m_n, ...] tensor.
+        full_ids = torch.arange(m_n, dtype=torch.int64)
+        full_pos = torch.arange(m_start, m_ctx, dtype=torch.int64)
+        full_emb = m.embed_tokens(full_ids)
+        full_hidden = full_emb.unsqueeze(1).expand(-1, 4, -1).contiguous()
+        full_pre = torch.zeros((m_n, 4), dtype=torch.float32)
+        full_pre[:, 0] = 1.0
+        full_norm = m.layers[0].input_norm(model_mod._collapse_hc(full_hidden, full_pre))
+        shard0 = Dsv41PrefillShard(m_n, 0, 2)
+        shard1 = Dsv41PrefillShard(m_n, 1, 2)
+        assert shard1.valid < shard1.width  # verifies non-divisible n_full padding handling!
+
+        # Mock deterministic compute_keys_only: row value encodes (token_norm_sum, position)
+        def _fake_compute_keys(
+            hidden_in: torch.Tensor, pos_in: torch.Tensor, _rope: torch.Tensor
+        ) -> torch.Tensor:
+            if hidden_in.size(0) == 0:
+                return hidden_in.new_empty((0, 4))
+            return torch.stack(
+                (
+                    pos_in.to(torch.bfloat16),
+                    hidden_in[:, 0],
+                    hidden_in[:, 1],
+                    hidden_in[:, 2],
+                ),
+                dim=1,
+            )
+
+        expected_all_keys = _fake_compute_keys(full_norm, full_pos, torch.zeros((m_ctx, 2)))
+        r0_keys = shard0.pad(_fake_compute_keys(full_norm.narrow(0, shard0.start, shard0.valid), full_pos.narrow(0, shard0.start, shard0.valid), torch.zeros((m_ctx, 2))))
+        r0_hidden = shard0.select(full_hidden)
+        r0_pre = shard0.select(full_pre)
+        r0_norm = shard0.select(full_norm)
+
+        def _fake_tp_ag(val: torch.Tensor, *, dim: int, world_size: int) -> torch.Tensor:
+            assert dim == 0 and world_size == 2
+            if val.shape == (shard1.width, 4) and val.dtype == torch.float32:
+                return torch.cat((r0_pre, val), dim=0)
+            if val.shape == (shard1.width, 4):
+                return torch.cat((r0_keys, val), dim=0)
+            if val.shape == (m_window, 4, 16):
+                return torch.cat((val, val), dim=0)
+            if val.shape == (m_window, 4):
+                return torch.cat((val, val), dim=0)
+            if val.shape == (m_window, 16):
+                return torch.cat((val, val), dim=0)
+            if val.shape == (shard1.width, 4, 16):
+                return torch.cat((r0_hidden, val), dim=0)
+            if val.shape == (shard1.width, 16):
+                return torch.cat((r0_norm, val), dim=0)
+            raise AssertionError(f"Unexpected tp_all_gather shape {tuple(val.shape)} dtype={val.dtype}")
+
+        monkeypatch.setattr(communication, "tp_all_gather", _fake_tp_ag)
+        monkeypatch.setattr(communication, "try_ipc_allgather", lambda *_a, **_kw: None)
+        monkeypatch.setattr(m.layers[0].attention, "publish_source_kv_only", lambda *_a, **_kw: None)
+        monkeypatch.setattr(m.layers[0].attention, "compute_keys_only", _fake_compute_keys)
+
+        model_swa = torch.full((m_blocks, m_block, 1, 4), -1024.0, dtype=torch.bfloat16)
+        model_table = torch.arange(m_blocks, dtype=torch.int32).unsqueeze(0)
+        scatter_records: list[tuple[int, int]] = []
+
+        def _model_scatter(cache_swa: torch.Tensor, table: torch.Tensor, start_pos: int, values: torch.Tensor) -> None:
+            scatter_records.append((start_pos, values.size(0)))
+            _scatter_sim(cache_swa, table, start_pos, values)
+
+        monkeypatch.setattr(ops, "deepseek_v41_scatter_wide_prefill_cache_native", _model_scatter)
+
+        def _fake_l0_forward(
+            _self_layer: object,
+            hidden_in: torch.Tensor,
+            carried_pre_in: torch.Tensor,
+            *_a: object,
+            prepublished_source_kv: tuple[torch.Tensor, int, int] | None = None,
+            **_kw: object,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            assert prepublished_source_kv is not None
+            keys_arg, start_arg, _floor = prepublished_source_kv
+            assert start_arg == m_start and keys_arg.size(0) == m_n
+            _model_scatter(model_swa, model_table, start_arg, keys_arg)
+            return hidden_in, carried_pre_in, None
+
+        def _fake_l1_forward(
+            _self_layer: object,
+            hidden_in: torch.Tensor,
+            carried_pre_in: torch.Tensor,
+            *_a: object,
+            **_kw: object,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            return hidden_in, carried_pre_in, None
+
+        orig_fwd_layer = model_mod.DeepseekV41DecoderLayer._forward_layer
+
+        def _dispatch_fwd_layer(self_layer: object, *args: object, **kwargs: object):
+            if getattr(self_layer, "layer_id", -1) == 0:
+                return _fake_l0_forward(self_layer, *args, **kwargs)
+            if getattr(self_layer, "layer_id", -1) == 1:
+                return _fake_l1_forward(self_layer, *args, **kwargs)
+            return orig_fwd_layer(self_layer, *args, **kwargs)
+
+        monkeypatch.setattr(model_mod.DeepseekV41DecoderLayer, "_forward_layer", _dispatch_fwd_layer)
+        # Force partitioned prefill entry on CPU test by monkeypatching min_part_rows condition via layer0 moe
+        m.layers[0].moe._has_ragged_backend = lambda *_a: True
+        m.layers[0].moe._prefill_bf16_reduce = True
+
+        step_m = DeepseekV41AttentionStep(
+            caches=(
+                Dsv41LayerCache(model_swa, None, None, None),
+                Dsv41LayerCache(torch.zeros_like(model_swa), None, None, None),
+            ),
+            swa_table=model_table,
+            compressed_tables={1: model_table},
+            query_lengths=(m_n,),
+            context_lengths=(m_ctx,),
+            is_spec_verify=False,
+            cache_only_prefill=cache_only,
+        )
+        # Ensure shard is entered on CPU model by passing shard-compatible state directly via monkeypatched condition
+        # Wait: DeepseekV41Model.forward sets shard only when _partition_end > 0 and input_ids.numel() > min_part_rows.
+        # Since window_size == 4 and _replay_layer == _partition_end == 1 and _has_ragged_backend is True,
+        # min_part_rows == window_size == 4 < m_n (19), so sharded prefill + can_ced_tail_source activate directly!
+        rope_m = (torch.zeros((m_ctx, 2)), torch.zeros((m_ctx, 2)))
+        with torch.no_grad(), set_forward_context(ForwardContext({DeepseekV41AttentionStep: step_m})):
+            m(full_ids, full_pos, rope_m, None, -1)
+
+        assert scatter_records == [(m_start, m_n)], f"cache_only={cache_only}: got {scatter_records}"
+        for pos in range(m_start, m_ctx):
+            slot_val = model_swa[pos // m_block, pos % m_block, 0]
+            assert not torch.equal(slot_val, torch.full_like(slot_val, -1024.0)), (
+                f"cache_only={cache_only}: unwritten SWA slot at pos={pos}"
+            )
+            torch.testing.assert_close(slot_val, expected_all_keys[pos - m_start])

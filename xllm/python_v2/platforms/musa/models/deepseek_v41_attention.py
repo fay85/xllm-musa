@@ -888,6 +888,8 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         rope_table: torch.Tensor,
     ) -> torch.Tensor:
         """Project, normalize, and rotate SWA keys for a subset of rows without computing Q."""
+        if hidden.size(0) == 0:
+            return hidden.new_empty((0, self.cfg.head_dim))
         if positions.dtype != torch.int64 or not positions.is_contiguous():
             positions = positions.to(dtype=torch.int64).contiguous()
         qkv_fp8_t = getattr(self, "_qkv_fp8_t", None)
@@ -916,16 +918,13 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
         key = self.kv_norm(raw_kv)
         return self._rotate_key(key, positions, rope_table, skip=False)
 
-    def commit_swa_tail_only(
+    def commit_swa_keys(
         self,
-        hidden: torch.Tensor,
-        positions: torch.Tensor,
-        rope_table: torch.Tensor,
+        keys: torch.Tensor,
         state: DeepseekV41AttentionStep,
         start_position: int,
     ) -> None:
-        """Compute and commit only the final SWA window keys for cache-only prefill exit."""
-        keys = self.compute_keys_only(hidden, positions, rope_table)
+        """Commit all source-layer SWA keys covering [start_position .. context - 1]."""
         ops.deepseek_v41_scatter_wide_prefill_cache_native(
             state.caches[self.layer_id].swa, state.swa_table[0:1], start_position, keys
         )
@@ -1857,8 +1856,11 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
             pending_writes.append((Dsv41SwaScatter(cache.swa, slots), key))
             return result
         if prepublished_source_kv is not None:
-            key_full, key_start, swa_floor = prepublished_source_kv
-            key_keep = key_full.shape[0]
+            all_keys, full_start, swa_floor = prepublished_source_kv
+            n_full = all_keys.shape[0]
+            key_keep = min(n_full, 2 * window)
+            key_full = all_keys[n_full - key_keep :] if key_keep < n_full else all_keys
+            key_start = full_start + (n_full - key_keep)
             no_past_needed = (key_start > 0 and key_keep >= 2 * window) or (
                 getattr(self, "_skip_dummy_ring_cat", True)
                 and key_start == 0
@@ -1894,7 +1896,10 @@ class DeepseekV41Attention(DeepseekV41AttentionSelectionMixin, nn.Module):
                 allow_cache=allow_cache,
             )
             result = self._sparse_attention(query, rows, picks)
-            ops.deepseek_v41_scatter_wide_prefill_cache_native(cache.swa, swa, key_start, key_full)
+            # Commit ALL n_full SWA keys [full_start .. context - 1] AFTER attention
+            # so prefix-cached blocks on source layer 20 have zero unwritten slots
+            # and rolling 2-block rings are never overwritten before past reads.
+            ops.deepseek_v41_scatter_wide_prefill_cache_native(cache.swa, swa, full_start, all_keys)
             return result
         swa_floor = step.request_state[request].swa_floor
         skip_dummy_ring = (
