@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -189,9 +190,12 @@ class MMInputTransfer {
 
   // A mutable source still needs a content check on a prepared cache hit.
   enum class Action { DECODE, LOAD_ONLY, SKIP, PROBE, DECODE_LOADED };
+  using EarlyCacheHitFn = std::function<bool(size_t, const XXH3Key&)>;
+
   MMErrCode trans(const std::vector<Message>& messages,
                   MMInput& inputs,
-                  const std::vector<Action>* actions = nullptr);
+                  const std::vector<Action>* actions = nullptr,
+                  const EarlyCacheHitFn& early_cache_hit = nullptr);
 
   // Complete a probed raw-media batch without reading its sources again.
   MMErrCode decode_loaded(const MMContentVec& media, MMInput& inputs);
@@ -201,13 +205,16 @@ class MMInputTransfer {
                          MMInputItem& input,
                          const BinaryPayload& payload,
                          MediaRequestBudget* media_budget,
-                         Action action = Action::DECODE);
+                         Action action = Action::DECODE,
+                         size_t global_item_index = 0,
+                         const EarlyCacheHitFn& early_cache_hit = nullptr);
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
                            const BinaryPayload& payload,
                            const std::vector<Action>* actions,
                            size_t item_offset,
-                           MediaRequestBudget& media_budget);
+                           MediaRequestBudget& media_budget,
+                           const EarlyCacheHitFn& early_cache_hit = nullptr);
 
   // Lazily creates threadpool_ on first use.
   ThreadPool& pool();

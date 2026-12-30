@@ -81,7 +81,8 @@ MMInputTransfer::~MMInputTransfer() {}
 
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
                                  MMInput& inputs,
-                                 const std::vector<Action>* actions) {
+                                 const std::vector<Action>* actions,
+                                 const EarlyCacheHitFn& early_cache_hit) {
   inputs.clear();
   MediaRequestBudget media_budget;
   size_t item_offset = 0;
@@ -94,8 +95,13 @@ MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
     }
 
     std::vector<MMInputItem> ins;
-    MMErrCode code = this->trans_parallel(
-        *mmc, ins, inputs.payload(), actions, item_offset, media_budget);
+    MMErrCode code = this->trans_parallel(*mmc,
+                                          ins,
+                                          inputs.payload(),
+                                          actions,
+                                          item_offset,
+                                          media_budget,
+                                          early_cache_hit);
     if (code != MMErrCode::SUCCESS) {
       inputs.clear();
       return code;
@@ -129,13 +135,27 @@ MMErrCode MMInputTransfer::decode_loaded(const MMContentVec& media,
       media, inputs.mutable_items(), inputs.payload(), &actions, 0, budget);
 }
 
-MMErrCode MMInputTransfer::process_item(const MMContent& content,
-                                        MMInputItem& input,
-                                        const BinaryPayload& payload,
-                                        MediaRequestBudget* media_budget,
-                                        Action action) {
-  MMErrCode code = mm_handlers_->process(
-      content.type, content, input, payload, media_budget, action);
+MMErrCode MMInputTransfer::process_item(
+    const MMContent& content,
+    MMInputItem& input,
+    const BinaryPayload& payload,
+    MediaRequestBudget* media_budget,
+    Action action,
+    size_t global_item_index,
+    const EarlyCacheHitFn& early_cache_hit) {
+  MMHandlerBase::SkipDecodePredicate skip_decode;
+  if (early_cache_hit && action == Action::DECODE) {
+    skip_decode = [&early_cache_hit, global_item_index](const XXH3Key& key) {
+      return early_cache_hit(global_item_index, key);
+    };
+  }
+  MMErrCode code = mm_handlers_->process(content.type,
+                                         content,
+                                         input,
+                                         payload,
+                                         media_budget,
+                                         action,
+                                         skip_decode);
   const bool success = code == MMErrCode::SUCCESS;
   if (success && action == Action::DECODE && !input.is_embedding()) {
     apply_uuid_key(content, input);
@@ -169,12 +189,14 @@ MMErrCode MMInputTransfer::process_item(const MMContent& content,
   return code;
 }
 
-MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
-                                          std::vector<MMInputItem>& inputs,
-                                          const BinaryPayload& payload,
-                                          const std::vector<Action>* actions,
-                                          size_t item_offset,
-                                          MediaRequestBudget& media_budget) {
+MMErrCode MMInputTransfer::trans_parallel(
+    const MMContentVec& mmc,
+    std::vector<MMInputItem>& inputs,
+    const BinaryPayload& payload,
+    const std::vector<Action>* actions,
+    size_t item_offset,
+    MediaRequestBudget& media_budget,
+    const EarlyCacheHitFn& early_cache_hit) {
   size_t mm_count =
       std::count_if(mmc.begin(), mmc.end(), [](const MMContent& item) {
         return item.type != "text";
@@ -218,6 +240,24 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
     return MMErrCode::SUCCESS;
   }
 
+  if (tasks.size() == 1) {
+    ProcessTask& t = tasks[0];
+    const std::string& type = mmc[t.content_index].type;
+    MMErrCode code = process_item(
+        mmc[t.content_index],
+        inputs[t.input_index],
+        payload,
+        &media_budget,
+        actions ? (*actions)[item_offset + t.input_index] : Action::DECODE,
+        item_offset + t.input_index,
+        early_cache_hit);
+    if (code != MMErrCode::SUCCESS) {
+      LOG(ERROR) << "process failed at input index " << t.input_index
+                 << ", type=" << type;
+    }
+    return code;
+  }
+
   std::atomic<MMErrCode> error{MMErrCode::SUCCESS};
   BlockingCounter counter(static_cast<int32_t>(tasks.size()));
   for (size_t i = 0; i < tasks.size(); ++i) {
@@ -230,7 +270,9 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
             inputs[t.input_index],
             payload,
             &media_budget,
-            actions ? (*actions)[item_offset + t.input_index] : Action::DECODE);
+            actions ? (*actions)[item_offset + t.input_index] : Action::DECODE,
+            item_offset + t.input_index,
+            early_cache_hit);
         if (code != MMErrCode::SUCCESS) {
           LOG(ERROR) << "process failed at input index " << t.input_index
                      << ", type=" << type;

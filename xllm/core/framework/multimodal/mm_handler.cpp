@@ -102,16 +102,10 @@ MMErrCode MMHandlerBase::process(const MMContent& content,
                                  MMInputItem& input,
                                  const BinaryPayload& payload,
                                  MediaRequestBudget* media_budget,
-                                 bool load_only) {
+                                 bool load_only,
+                                 const SkipDecodePredicate& skip_decode) {
   MMErrCode code = this->load(content, input, payload, media_budget);
   if (code != MMErrCode::SUCCESS) return code;
-
-  if (!load_only) {
-    code = this->decode(input, media_budget);
-    if (code != MMErrCode::SUCCESS) {
-      return code;
-    }
-  }
 
   if (!content.uuid.has_value() && !input.raw_data.empty()) {
     input.hash_key = hash_string(input.raw_data);
@@ -124,6 +118,20 @@ MMErrCode MMHandlerBase::process(const MMContent& content,
                  background.size());
       input.hash_key = hash_string(key);
     }
+  }
+
+  if (load_only) {
+    return MMErrCode::SUCCESS;
+  }
+
+  if (input.hash_key.has_value() && skip_decode &&
+      skip_decode(*input.hash_key)) {
+    return MMErrCode::SUCCESS;
+  }
+
+  code = this->decode(input, media_budget);
+  if (code != MMErrCode::SUCCESS) {
+    return code;
   }
 
   return MMErrCode::SUCCESS;
@@ -482,12 +490,14 @@ MMErrCode MMHandlerSet::probe(MMInputItem& raw, MediaRequestBudget& budget) {
   return MMErrCode::SUCCESS;
 }
 
-MMErrCode MMHandlerSet::process(const std::string& type,
-                                const MMContent& content,
-                                MMInputItem& input,
-                                const BinaryPayload& payload,
-                                MediaRequestBudget* media_budget,
-                                MMInputTransfer::Action action) {
+MMErrCode MMHandlerSet::process(
+    const std::string& type,
+    const MMContent& content,
+    MMInputItem& input,
+    const BinaryPayload& payload,
+    MediaRequestBudget* media_budget,
+    MMInputTransfer::Action action,
+    const MMHandlerBase::SkipDecodePredicate& skip_decode) {
   auto itor = handlers_.find(type);
   if (itor == handlers_.end()) {
     return MMErrCode::HANDLER_ERR;
@@ -498,8 +508,13 @@ MMErrCode MMHandlerSet::process(const std::string& type,
   if (action == Action::DECODE_LOADED) {
     return handler->decode(input, media_budget);
   }
-  const auto code = handler->process(
-      content, input, payload, media_budget, action != Action::DECODE);
+  const auto code =
+      handler->process(content,
+                       input,
+                       payload,
+                       media_budget,
+                       action != Action::DECODE,
+                       action == Action::DECODE ? skip_decode : nullptr);
   if (code != MMErrCode::SUCCESS || action != Action::PROBE) {
     return code;
   }

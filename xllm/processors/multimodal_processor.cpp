@@ -108,7 +108,8 @@ bool project_media(const MultimodalProcessorBase& processor,
 Status MultimodalProcessorBase::transfer_mm_input(
     const std::vector<Message>& messages,
     MMInput& inputs,
-    const std::vector<MMInputTransfer::Action>* actions) const {
+    const std::vector<MMInputTransfer::Action>* actions,
+    const MMInputTransfer::EarlyCacheHitFn& early_cache_hit) const {
   if (actions && std::all_of(actions->begin(), actions->end(), [](auto a) {
         return a == MMInputTransfer::Action::SKIP;
       })) {
@@ -122,7 +123,8 @@ Status MultimodalProcessorBase::transfer_mm_input(
     return {};
   }
   Timer timer;
-  const auto code = transfer().trans(messages, inputs, actions);
+  const auto code =
+      transfer().trans(messages, inputs, actions, early_cache_hit);
   return finish_transfer(code, timer.elapsed_milliseconds());
 }
 

@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/multimodal/mm_handler.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/glm4v_image_processor.h"
 #include "processors/glm4v_video_processor.h"
@@ -632,6 +633,172 @@ TEST(MultimodalProcessorTest,
                     out)
                 .code(),
             StatusCode::INVALID_ARGUMENT);
+}
+
+TEST(MMHandlerSkipDecodeTest, SkipsDecodeWhenPredicateMatchesRawHash) {
+  class CountingHandler final : public MMHandlerBase {
+   public:
+    MMErrCode load(const MMContent& /*content*/,
+                   MMInputItem& input,
+                   const BinaryPayload& /*payload*/) override {
+      ++load_calls;
+      input.type = MMType::IMAGE;
+      input.raw_data = "raw-image-payload";
+      return MMErrCode::SUCCESS;
+    }
+    MMErrCode decode(MMInputItem& /*input*/) override {
+      ++decode_calls;
+      return MMErrCode::SUCCESS;
+    }
+    int32_t load_calls = 0;
+    int32_t decode_calls = 0;
+  };
+
+  CountingHandler handler;
+  MMContent content("image_url", ImageURL{.url = "data:image/png;base64,AA=="});
+  BinaryPayload payload;
+
+  MMInputItem miss_item;
+  int32_t predicate_calls = 0;
+  ASSERT_EQ(handler.process(
+                content,
+                miss_item,
+                payload,
+                /*media_budget=*/nullptr,
+                /*load_only=*/false,
+                [&](const XXH3Key& key) {
+                  ++predicate_calls;
+                  EXPECT_TRUE(key == hash_string("raw-image-payload"));
+                  return false;
+                }),
+            MMErrCode::SUCCESS);
+  EXPECT_EQ(handler.load_calls, 1);
+  EXPECT_EQ(handler.decode_calls, 1);
+  EXPECT_EQ(predicate_calls, 1);
+  ASSERT_TRUE(miss_item.hash_key.has_value());
+
+  MMInputItem hit_item;
+  ASSERT_EQ(handler.process(
+                content,
+                hit_item,
+                payload,
+                /*media_budget=*/nullptr,
+                /*load_only=*/false,
+                [&](const XXH3Key& key) {
+                  ++predicate_calls;
+                  return key == *miss_item.hash_key;
+                }),
+            MMErrCode::SUCCESS);
+  EXPECT_EQ(handler.load_calls, 2);
+  EXPECT_EQ(handler.decode_calls, 1);
+  EXPECT_EQ(predicate_calls, 2);
+  ASSERT_TRUE(hit_item.hash_key.has_value());
+  EXPECT_TRUE(*hit_item.hash_key == *miss_item.hash_key);
+
+  MMInputItem load_only_item;
+  ASSERT_EQ(handler.process(
+                content,
+                load_only_item,
+                payload,
+                /*media_budget=*/nullptr,
+                /*load_only=*/true,
+                [&](const XXH3Key&) {
+                  ++predicate_calls;
+                  return true;
+                }),
+            MMErrCode::SUCCESS);
+  EXPECT_EQ(handler.load_calls, 3);
+  EXPECT_EQ(handler.decode_calls, 1);
+  EXPECT_EQ(predicate_calls, 2);
+}
+
+TEST(CacheableMultimodalProcessorTest, ReusesCachedItemWithoutRedecodingRawHash) {
+  constexpr char kTinyPngDataUrl[] =
+      "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQIHWP4z8AAAAMB"
+      "AQBb2/lEAAAAAElFTkSuQmCC";
+
+  class StubProcessor final : public MultimodalProcessorBase {
+   public:
+    StubProcessor() : MultimodalProcessorBase(/*tokenizer=*/nullptr) {}
+    bool process_prompt(std::string& /*prompt*/,
+                        MMData& /*mm_data*/,
+                        std::vector<int32_t>& /*token_ids*/,
+                        std::optional<double>* /*encode_ms*/) override {
+      return true;
+    }
+    bool process_multimodal(const MMInput& inputs,
+                            MMData& data) const override {
+      ++process_calls_;
+      MMItemVec items;
+      items.reserve(inputs.size());
+      for (const MMInputItem& input : inputs.items()) {
+        MMDataItem item(static_cast<MMType::Value>(input.type));
+        item.add("pixel_values", torch::ones({1, 3}));
+        items.emplace_back(std::move(item));
+      }
+      data.set(MMType::IMAGE, std::move(items));
+      assign_mm_hash_keys(inputs, data);
+      return true;
+    }
+    int32_t process_calls() const { return process_calls_; }
+
+   private:
+    mutable int32_t process_calls_ = 0;
+  };
+
+  auto inner = std::make_unique<StubProcessor>();
+  const StubProcessor* inner_ptr = inner.get();
+  CacheableMultimodalProcessor processor(std::move(inner),
+                                         /*max_cache_items=*/8);
+
+  const std::vector<Message> single_msg{
+      {"user", MMContentVec{MMContent("image_url",
+                                      ImageURL{.url = kTinyPngDataUrl})}}};
+  MMData first_out;
+  ASSERT_TRUE(
+      processor.process_mm_input(single_msg, BinaryPayload(), first_out).ok());
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
+  const XXH3Key first_key =
+      first_out.items<MMItemVec>().front().state().schedule_data().key;
+
+  MMData second_out;
+  ASSERT_TRUE(
+      processor.process_mm_input(single_msg, BinaryPayload(), second_out).ok());
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
+  EXPECT_TRUE(
+      second_out.items<MMItemVec>().front().state().schedule_data().key ==
+      first_key);
+
+  const std::vector<Message> multi_msg{
+      {"user",
+       MMContentVec{
+           MMContent("image_url", ImageURL{.url = kTinyPngDataUrl}),
+           MMContent("image_url", ImageURL{.url = kTinyPngDataUrl}),
+       }}};
+  MMData multi_out;
+  ASSERT_TRUE(
+      processor.process_mm_input(multi_msg, BinaryPayload(), multi_out).ok());
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
+  ASSERT_EQ(multi_out.items<MMItemVec>().size(), 2);
+
+  // Submitting identical raw bytes under a different modality must not reuse
+  // the cached IMAGE item or skip decode.
+  constexpr char kTinyPngAsAudioDataUrl[] =
+      "data:audio/wav;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQIHWP4z8AAAAMB"
+      "AQBb2/lEAAAAAElFTkSuQmCC";
+  const std::vector<Message> mismatched_modality_msg{
+      {"user",
+       MMContentVec{MMContent("audio_url",
+                              AudioURL{.url = kTinyPngAsAudioDataUrl})}}};
+  MMData mismatched_out;
+  EXPECT_EQ(processor
+                .process_mm_input(
+                    mismatched_modality_msg, BinaryPayload(), mismatched_out)
+                .code(),
+            StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
 }
 
 }  // namespace

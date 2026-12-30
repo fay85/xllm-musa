@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -145,6 +147,7 @@ Status CacheableMultimodalProcessor::process_mm_input(
   using Action = MMInputTransfer::Action;
   std::vector<std::optional<MMDataItem>> slots;
   std::vector<Action> actions;
+  std::vector<MMType> expected_types;
   std::vector<bool> cache_checked;
   std::unordered_map<std::string_view, MMType> seen_uuid_types;
 
@@ -160,6 +163,7 @@ Status CacheableMultimodalProcessor::process_mm_input(
         continue;
       }
       const MMType expected_type = raw_content_type_to_mm_type(content.type);
+      expected_types.push_back(expected_type);
       if (prepared) {
         const size_t i = slots.size();
         if (i >= prepared->size() || content.uuid ||
@@ -224,7 +228,36 @@ Status CacheableMultimodalProcessor::process_mm_input(
     return {StatusCode::INVALID_ARGUMENT, "Prepared media count changed"};
   }
   MMInput inputs(std::move(payload));
-  Status transfer_status = transfer_mm_input(messages, inputs, &actions);
+  std::vector<uint8_t> early_checked(slots.size(), 0);
+  MMInputTransfer::EarlyCacheHitFn early_cache_hit;
+  const bool any_decode =
+      std::any_of(actions.begin(), actions.end(), [](Action action) {
+        return action == Action::DECODE;
+      });
+  if (any_decode) {
+    early_cache_hit = [&](size_t idx, const XXH3Key& key) -> bool {
+      if (cache_checked[idx] || actions[idx] != Action::DECODE ||
+          expected_types[idx] == MMType::NONE) {
+        return false;
+      }
+      early_checked[idx] = 1;
+      std::optional<MMDataItem> hit = cache_->lookup(key);
+      if (hit.has_value() && hit->type() != expected_types[idx]) {
+        hit.reset();
+      }
+      MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
+                                 "processor",
+                                 hit.has_value() ? "hit" : "miss",
+                                 1);
+      if (hit.has_value()) {
+        slots[idx] = std::move(hit.value());
+        return true;
+      }
+      return false;
+    };
+  }
+  Status transfer_status =
+      transfer_mm_input(messages, inputs, &actions, early_cache_hit);
   if (!transfer_status.ok() || slots.empty()) {
     return transfer_status;
   }
@@ -250,9 +283,13 @@ Status CacheableMultimodalProcessor::process_mm_input(
         continue;
       }
       MMInputItem& item = items[i];
-      if (!cache_checked[i] && !item.is_embedding() &&
+      if (!cache_checked[i] && !early_checked[i] && !item.is_embedding() &&
           item.hash_key.has_value()) {
         std::optional<MMDataItem> hit = cache_->lookup(item.hash_key.value());
+        if (hit.has_value() && expected_types[i] != MMType::NONE &&
+            hit->type() != expected_types[i]) {
+          hit.reset();
+        }
         MULTI_COUNTER_ADD_2_LABELS(mm_cache_lookups_total,
                                    "processor",
                                    hit.has_value() ? "hit" : "miss",

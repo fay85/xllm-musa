@@ -113,7 +113,8 @@ class MultimodalProcessorBase {
   Status transfer_mm_input(
       const std::vector<Message>& messages,
       MMInput& inputs,
-      const std::vector<MMInputTransfer::Action>* actions = nullptr) const;
+      const std::vector<MMInputTransfer::Action>* actions = nullptr,
+      const MMInputTransfer::EarlyCacheHitFn& early_cache_hit = nullptr) const;
 
   void record_processor_metrics(const Timer& timer, bool ok) const;
 

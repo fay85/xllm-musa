@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -37,11 +38,14 @@ class MMHandlerBase {
   MMHandlerBase() = default;
   virtual ~MMHandlerBase() = default;
 
+  using SkipDecodePredicate = std::function<bool(const XXH3Key&)>;
+
   MMErrCode process(const MMContent& content,
                     MMInputItem& input,
                     const BinaryPayload& payload,
                     MediaRequestBudget* media_budget = nullptr,
-                    bool load_only = false);
+                    bool load_only = false,
+                    const SkipDecodePredicate& skip_decode = nullptr);
 
   virtual MMErrCode load(const MMContent& content,
                          MMInputItem& input,
@@ -162,7 +166,8 @@ class MMHandlerSet {
       MMInputItem& input,
       const BinaryPayload& payload,
       MediaRequestBudget* media_budget = nullptr,
-      MMInputTransfer::Action action = MMInputTransfer::Action::DECODE);
+      MMInputTransfer::Action action = MMInputTransfer::Action::DECODE,
+      const MMHandlerBase::SkipDecodePredicate& skip_decode = nullptr);
 
  private:
   MMErrCode probe(MMInputItem& input, MediaRequestBudget& budget);
