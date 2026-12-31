@@ -1194,3 +1194,180 @@ def test_l3_multi_request_l39_l4a_ipc_ag_and_l6_vit_batching(monkeypatch: pytest
     vis._encode_and_align_1img = lambda *_a: (_ for _ in ()).throw(AssertionError("should batch >=2 imgs"))
     res = vis._encode_uniform_chunked(torch.zeros((2, 4, 2)), [(2, 2), (2, 2)], 4)
     assert batched_calls == [2] and len(res) == 2
+
+
+def test_prefill_mhc_bf16_routing_killswitch_and_alignment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _hc_metadata BF16 prefill routing, 128/129 & 1024/1025 boundaries,
+    kill-switch rollback, 16B alignment guard, autocast safety, and weight binding.
+    """
+    from contextlib import nullcontext
+
+    cfg_tp8 = model.DeepseekV41Config.from_dict({**_BASE, "tp_size": 8, "ep_size": 8, "hc_mult": 4, "window_size": 128})
+
+    class _MusaProxy:
+        def __init__(self, tensor: torch.Tensor, *, ptr: int = 256) -> None:
+            self._t, self._ptr = tensor, ptr
+            self.device = SimpleNamespace(type="musa")
+            self.dtype, self.ndim, self.shape = tensor.dtype, tensor.ndim, tensor.shape
+
+        def size(self, dim: int | None = None) -> torch.Size | int:
+            return self._t.size() if dim is None else self._t.size(dim)
+
+        def flatten(self, start_dim: int = 0) -> "_MusaProxy":
+            return _MusaProxy(self._t.flatten(start_dim), ptr=self._ptr)
+
+        def contiguous(self) -> "_MusaProxy":
+            return self
+
+        def clone(self) -> "_MusaProxy":
+            return _MusaProxy(self._t.clone(), ptr=256)
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def float(self) -> torch.Tensor:
+            return self._t.float()
+
+    def _make_layer(*, early: bool, opt_on: bool, mhc_dir: str = "assets") -> model.DeepseekV41DecoderLayer:
+        layer = model.DeepseekV41DecoderLayer.__new__(model.DeepseekV41DecoderLayer)
+        layer.layer_id, layer.cfg = (0 if early else 21), cfg_tp8
+        layer._bf16_prefill, layer._tail_meta, layer._mhc_bf16_prefill_opt = early, (not early), opt_on
+        layer._tail_fast_mhc_max_rows, layer._wmma_max_rows, layer._wmma_splits = 1024, 256, 16
+        layer._mhc_directory = mhc_dir
+        return layer
+
+    events: list[str] = []
+    width = 32
+    _orig_linear, _orig_autocast = torch.nn.functional.linear, torch.amp.autocast
+    linear_mode = ["bf16"]
+    linear_calls = [0]
+
+    def _fake_linear(inp: object, weight: object) -> object:
+        t_in = inp._t if isinstance(inp, _MusaProxy) else inp
+        t_w = weight._t if isinstance(weight, _MusaProxy) else weight
+        out = _orig_linear(t_in, t_w)
+        if not isinstance(inp, _MusaProxy):
+            return out
+        linear_calls[0] += 1
+        if linear_mode[0] == "fp16" or (linear_mode[0] == "fp16_once" and linear_calls[0] == 1):
+            return _MusaProxy(out.to(torch.float16), ptr=256)
+        return _MusaProxy(out, ptr=256)
+
+    def _rec(tag: str, flat: object, scale: object, base: object) -> tuple[object, object, object]:
+        if tag == "bf16":
+            assert flat.data_ptr() % 16 == 0
+        events.append(f"{tag}:{flat.size(0)}")
+        return flat, scale, base
+
+    monkeypatch.setattr(
+        torch.amp, "autocast",
+        lambda device_type, **kw: nullcontext() if (device_type == "musa" and not hasattr(torch, "musa")) else _orig_autocast(device_type=device_type, **kw),
+    )
+    monkeypatch.setattr(ops, "deepseek_v41_mhc_bf16_rms_meta", lambda f, r, s, b, *_a: (assert_bf16_raw(f, r) or _rec("bf16", f, s, b)))
+    monkeypatch.setattr(ops, "deepseek_v41_mhc_prenorm_meta", lambda f, _w, s, b, *_a: _rec("prenorm", f, s, b))
+    monkeypatch.setattr(ops, "deepseek_v41_mhc_prenorm_native", lambda f, _w, s, b, *_a: _rec("wmma", f, s, b))
+    monkeypatch.setattr(ops, "deepseek_v4_hc_pre_metadata", lambda m, *_a: _rec("fp32", m, m, m))
+    monkeypatch.setattr(torch.nn.functional, "linear", _fake_linear)
+
+    def assert_bf16_raw(flat: object, raw: object) -> None:
+        assert raw.shape == (flat.size(0), 24) and raw.dtype == torch.bfloat16
+
+    w_fp32 = torch.zeros((24, width), dtype=torch.float32)
+    w_wmma_raw = torch.nn.functional.pad(w_fp32.bfloat16(), (0, 0, 0, 8)).contiguous()
+    w_bf16_slice = w_wmma_raw[:24]
+    assert w_bf16_slice.data_ptr() == w_wmma_raw.data_ptr()
+    w_bf16, w_wmma = _MusaProxy(w_bf16_slice), _MusaProxy(w_wmma_raw)
+    scale, base = _MusaProxy(torch.ones(3, dtype=torch.float32)), _MusaProxy(torch.zeros(24, dtype=torch.float32))
+
+    def _run(rows: int, *, early: bool, opt_on: bool, mhc_dir: str = "assets", ptr: int = 256,
+             part: bool = False, verify: bool = False, wmma: object = None) -> list[str]:
+        events.clear()
+        res = _MusaProxy(torch.ones((rows, 4, width // 4), dtype=torch.bfloat16), ptr=ptr)
+        _make_layer(early=early, opt_on=opt_on, mhc_dir=mhc_dir)._hc_metadata(
+            res, w_fp32, scale, base, w_bf16, partitioned=part, is_spec_verify=verify, wmma_weight=wmma
+        )
+        return list(events)
+
+    # 1. Early/tail large unpartitioned prefill + kill-switch=0 exact rollback (zero tail bypass)
+    for rows in (2126, 4088, 4089, 8192):
+        assert _run(rows, early=True, opt_on=True) == [f"bf16:{rows}"]
+        assert _run(rows, early=False, opt_on=True) == [f"bf16:{rows}"]
+        assert _run(rows, early=True, opt_on=False) == ([f"bf16:{rows}"] if rows >= 4089 else [f"fp32:{rows}"])
+        assert _run(rows, early=False, opt_on=False) == [f"fp32:{rows}"]
+
+    # 2. Priority order & boundaries: WMMA > resident (early <=128, tail <=1024, partitioned <512) > BF16
+    assert _run(128, early=False, opt_on=True, verify=True, wmma=w_wmma) == ["wmma:128"]
+    assert _run(128, early=True, opt_on=True) == ["prenorm:128"]
+    assert _run(128, early=True, opt_on=False) == ["prenorm:128"]
+    assert _run(129, early=True, opt_on=True) == ["bf16:129"]
+    assert _run(129, early=True, opt_on=False) == ["fp32:129"]
+    assert _run(1024, early=False, opt_on=True) == ["prenorm:1024"]
+    assert _run(1025, early=False, opt_on=True) == ["bf16:1025"]
+    assert _run(256, early=True, opt_on=True, part=True) == ["prenorm:256"]
+    assert _run(2126, early=False, opt_on=True, verify=True) == ["fp32:2126"]
+
+    # 3. Unset XLLM_DSV41_MATE_MHC_DIR must NOT expand BF16 into <=128 early, <=1024 tail, or short partitioned
+    assert _run(64, early=True, opt_on=True, mhc_dir="") == ["fp32:64"]
+    assert _run(128, early=True, opt_on=True, mhc_dir="") == ["fp32:128"]
+    assert _run(129, early=True, opt_on=True, mhc_dir="") == ["bf16:129"]
+    assert _run(512, early=False, opt_on=True, mhc_dir="") == ["fp32:512"]
+    assert _run(1024, early=False, opt_on=True, mhc_dir="") == ["fp32:1024"]
+    assert _run(256, early=True, opt_on=True, mhc_dir="", part=True) == ["fp32:256"]
+
+    # 4. Alignment, CPU rejection, FP16 autocast rejection, no double-retry, FP32 fallback precision
+    assert _run(2126, early=False, opt_on=True, ptr=258) == ["fp32:2126"]
+    assert _run(4089, early=True, opt_on=False, ptr=258) == ["bf16:4089"]
+    events.clear()
+    cpu_out = _make_layer(early=True, opt_on=False)._hc_metadata(
+        torch.ones((4089, 4, width // 4), dtype=torch.bfloat16), w_fp32, torch.ones(3), torch.zeros(24), w_bf16_slice
+    )
+    assert events == [] and cpu_out[0].shape == (4089, 4)
+    linear_mode[0] = "fp16"
+    assert _run(4089, early=True, opt_on=False) == ["fp32:4089"]
+    assert _run(2126, early=False, opt_on=True) == ["fp32:2126"]
+    linear_mode[0], linear_calls[0] = "fp16_once", 0
+    assert _run(4089, early=True, opt_on=True) == ["fp32:4089"] and linear_calls[0] == 1
+    monkeypatch.setattr(torch.nn.functional, "linear", _orig_linear)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.float16, enabled=True):
+        ac = _make_layer(early=False, opt_on=True, mhc_dir="")._hc_metadata(
+            torch.full((4, 4, width // 4), 100.0, dtype=torch.bfloat16),
+            torch.full((24, width), 100.0, dtype=torch.float32),
+            torch.ones(3), torch.zeros(24), None,
+        )
+    assert all(torch.isfinite(t).all() for t in ac)
+
+    # 5. Constructor invariants & zero-VRAM tail hc_*_bf16 weight binding
+    monkeypatch.setattr(model, "DeepseekV41Attention", lambda *_a, **_kw: torch.nn.Identity())
+    monkeypatch.setattr(model, "DeepseekV41MoE", lambda *_a, **_kw: torch.nn.Identity())
+    cfg_ctor = model.DeepseekV41Config.from_dict({
+        **_BASE, "hidden_size": 8, "tp_size": 8, "ep_size": 8, "hc_mult": 4, "window_size": 128, "first_k_dense_replace": 0,
+    })
+    for flag, exp in (("0", False), ("1", True)):
+        monkeypatch.setenv("XLLM_DSV41_PYV2_MHC_BF16_PREFILL", flag)
+        lay = model.DeepseekV41DecoderLayer(cfg_ctor, 21, torch.bfloat16, torch.device("cpu"), "")
+        assert lay._tail_fast_mhc_max_rows == 1024 and lay._mhc_bf16_prefill_opt is exp
+
+    for opt_on in (False, True):
+        lay = _make_layer(early=False, opt_on=opt_on)
+        torch.nn.Module.__init__(lay)
+        lay.layer_id, lay.cfg, lay._bf16_prefill, lay._tail_meta = 21, cfg_tp8, False, True
+        lay._mhc_bf16_prefill_opt, lay._wmma_max_rows = opt_on, 256
+        lay.input_norm, lay.ffn_norm = model.RMSNorm(8, 1e-5), model.RMSNorm(8, 1e-5)
+        lay.attention = lay.moe = SimpleNamespace(load_weights=lambda _sd: (0, []))
+        sd = {"layers.21.attn_norm.weight": torch.ones(8), "layers.21.ffn_norm.weight": torch.ones(8)}
+        for part in ("attn", "ffn"):
+            lay.register_buffer(f"hc_{part}_wmma", None, persistent=False)
+            lay.register_buffer(f"hc_{part}_bf16", None, persistent=False)
+            lay.register_parameter(f"hc_{part}_fn", torch.nn.Parameter(torch.empty(24, width)))
+            lay.register_parameter(f"hc_{part}_scale", torch.nn.Parameter(torch.empty(3)))
+            lay.register_parameter(f"hc_{part}_base", torch.nn.Parameter(torch.empty(24)))
+            sd[f"layers.21.hc_{part}_fn"] = torch.ones(24, width)
+            sd[f"layers.21.hc_{part}_scale"] = torch.ones(3)
+            sd[f"layers.21.hc_{part}_base"] = torch.zeros(24)
+        missing: list[str] = []
+        model.DeepseekV41ForCausalLM.__new__(model.DeepseekV41ForCausalLM)._load_attention([sd], 21, lay, missing)
+        assert not missing
+        for part in ("attn", "ffn"):
+            wmma_b, bf16_b = getattr(lay, f"hc_{part}_wmma"), getattr(lay, f"hc_{part}_bf16")
+            assert wmma_b is not None and wmma_b.shape == (32, width)
+            assert (bf16_b is not None and bf16_b.shape == (24, width) and bf16_b.data_ptr() == wmma_b.data_ptr()) if opt_on else (bf16_b is None)
