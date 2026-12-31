@@ -134,6 +134,7 @@ set(_TORCH_MUSA_KERNEL_HDRS
   deepseek_v41/kernels.h
   gdn_ops.h
   skinny_gemm.cuh
+  musa_device_error.cuh
   musa_device_utils.h
   musa_kernel_utils.h
   all_reduce_common.cuh
@@ -196,6 +197,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   register/normalization.cpp
   register/collectives.cpp
   register/gemm.cpp
+  register/graph_metadata.cpp
   musa_moe_gemm.cpp
   musa_fused_moe_aot.cpp
   moe_align.cu
@@ -232,6 +234,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/wmma_gemm.cu
   llm_decode_metadata_update.cu
   mtp_prepare_next_draft.cu
+  decode_graph_metadata_update.cu
+  row_copy.cu
   random_sample.cu
   rejection_sample.cu
   logits_processor.cu

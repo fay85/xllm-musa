@@ -22,9 +22,48 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#if defined(USE_MUSA)
+#include "core/kernels/musa/musa_ops_api.h"
+#endif
 #include "util/tensor_helper.h"
 
 namespace xllm {
+
+namespace {
+#if defined(USE_MUSA)
+bool supports_batched_clone_embeddings(const torch::Tensor& embeddings,
+                                       int32_t num_ids) {
+  return num_ids > 1 && embeddings.dim() == 3 &&
+         embeddings.device().type() == torch::kPrivateUse1;
+}
+
+bool try_clone_embeddings(const torch::Tensor& accepted_embeddings,
+                          const std::vector<int32_t>& accepted_lens,
+                          bool retain_replay_span,
+                          std::vector<torch::Tensor>& per_slot_out) {
+  return kernel::musa::try_clone_target_embeddings(
+      accepted_embeddings, accepted_lens, retain_replay_span, per_slot_out);
+}
+#else
+bool supports_batched_clone_embeddings(const torch::Tensor& embeddings,
+                                       int32_t num_ids) {
+  (void)embeddings;
+  (void)num_ids;
+  return false;
+}
+
+bool try_clone_embeddings(const torch::Tensor& accepted_embeddings,
+                          const std::vector<int32_t>& accepted_lens,
+                          bool retain_replay_span,
+                          std::vector<torch::Tensor>& per_slot_out) {
+  (void)accepted_embeddings;
+  (void)accepted_lens;
+  (void)retain_replay_span;
+  (void)per_slot_out;
+  return false;
+}
+#endif
+}  // namespace
 
 EmbeddingCache::EmbeddingCache(int32_t total_nums, bool retain_replay_span)
     : retain_replay_span_(retain_replay_span) {
@@ -175,7 +214,7 @@ void EmbeddingCache::write_target_context(
   const int32_t num_ids = static_cast<int32_t>(ids.size());
   const int32_t token_width =
       static_cast<int32_t>(accepted_tokens_cpu.size(/*dim=*/1));
-  for (int32_t i = 0; i < num_ids; ++i) {
+  const auto parse_accepted = [&](int32_t i) -> std::pair<int32_t, int32_t> {
     int32_t accepted_len = 0;
     int32_t last_token_id = -1;
     const int64_t row_offset = static_cast<int64_t>(i) * token_width;
@@ -191,7 +230,13 @@ void EmbeddingCache::write_target_context(
     }
     CHECK_GT(accepted_len, 0)
         << "each sequence must have at least one accepted target token";
-
+    return {accepted_len, last_token_id};
+  };
+  const auto write_state = [&](int32_t i,
+                               int32_t accepted_len,
+                               int32_t last_token_id,
+                               torch::Tensor precloned_slot) {
+    const int64_t row_offset = static_cast<int64_t>(i) * token_width;
     const int32_t last_idx = accepted_len - 1;
     DecodeState state;
     state.valid = true;
@@ -204,15 +249,48 @@ void EmbeddingCache::write_target_context(
       state.replay_token_ids.assign(
           accepted_tokens_data + row_offset,
           accepted_tokens_data + row_offset + accepted_len);
-      state.replay_embeddings = clone_contiguous_detached_tensor(
-          accepted_embeddings.select(/*dim=*/0, i).narrow(0, 0, accepted_len));
+      state.replay_embeddings =
+          precloned_slot.defined()
+              ? std::move(precloned_slot)
+              : clone_contiguous_detached_tensor(
+                    accepted_embeddings.select(/*dim=*/0, i)
+                        .narrow(0, 0, accepted_len));
       state.embedding = state.replay_embeddings.select(0, last_idx);
     } else {
-      state.embedding = clone_contiguous_detached_tensor(
-          accepted_embeddings.select(/*dim=*/0, i).select(/*dim=*/0, last_idx));
+      state.embedding = precloned_slot.defined()
+                            ? std::move(precloned_slot)
+                            : clone_contiguous_detached_tensor(
+                                  accepted_embeddings.select(/*dim=*/0, i)
+                                      .select(/*dim=*/0, last_idx));
     }
     DecodeState& tail = mutable_tail(ids[i]);
     tail = std::move(state);
+  };
+
+  if (!supports_batched_clone_embeddings(accepted_embeddings, num_ids)) {
+    for (int32_t i = 0; i < num_ids; ++i) {
+      const auto [accepted_len, last_token_id] = parse_accepted(i);
+      write_state(i, accepted_len, last_token_id, {});
+    }
+    return;
+  }
+
+  std::vector<int32_t> accepted_lens(static_cast<size_t>(num_ids), 0);
+  std::vector<int32_t> last_token_ids(static_cast<size_t>(num_ids), -1);
+  for (int32_t i = 0; i < num_ids; ++i) {
+    const auto [accepted_len, last_token_id] = parse_accepted(i);
+    accepted_lens[static_cast<size_t>(i)] = accepted_len;
+    last_token_ids[static_cast<size_t>(i)] = last_token_id;
+  }
+  std::vector<torch::Tensor> per_slot_clones;
+  const bool cloned = try_clone_embeddings(
+      accepted_embeddings, accepted_lens, retain_replay_span_, per_slot_clones);
+  for (int32_t i = 0; i < num_ids; ++i) {
+    write_state(i,
+                accepted_lens[static_cast<size_t>(i)],
+                last_token_ids[static_cast<size_t>(i)],
+                cloned ? std::move(per_slot_clones[static_cast<size_t>(i)])
+                       : torch::Tensor{});
   }
 }
 

@@ -2417,4 +2417,19 @@ void causal_conv1d_out(const torch::Tensor& output,
   NOT_IMPLEMENTED();
 #endif
 }
+torch::Tensor concat_row_slices(const std::vector<torch::Tensor>& slices) {
+  if (slices.empty()) {
+    return {};
+  }
+  if (slices.size() == 1 && slices.front().is_contiguous()) {
+    return slices.front();
+  }
+#if defined(USE_MUSA)
+  if (torch::Tensor out = musa::try_concat_row_slices(slices); out.defined()) {
+    return out;
+  }
+#endif
+  return slices.size() == 1 ? slices.front().contiguous() : torch::cat(slices);
+}
+
 }  // namespace xllm::kernel

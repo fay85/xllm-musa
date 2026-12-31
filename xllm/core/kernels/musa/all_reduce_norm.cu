@@ -27,6 +27,7 @@ limitations under the License.
 
 #include "core/kernels/musa/all_reduce_common.cuh"
 #include "core/kernels/musa/all_reduce_norm.h"
+#include "core/kernels/musa/musa_device_error.cuh"
 #include "core/kernels/musa/norm_utils.cuh"
 
 namespace xllm::kernel::musa {
@@ -1096,7 +1097,8 @@ __global__ void __launch_bounds__(256)
   for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
     const int64_t tok = static_cast<int64_t>(ids[r]);
     if (tok < 0 || tok >= vocab_size) {
-      __trap();
+      musa_report_device_error();
+      continue;
     }
     const uint4* w_row = weight + tok * local_vecs;
     for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
@@ -1147,7 +1149,8 @@ __global__ void __launch_bounds__(1024, 1)
   for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
     const int64_t tok = static_cast<int64_t>(ids[r]);
     if (tok < 0 || tok >= vocab_size) {
-      __trap();
+      musa_report_device_error();
+      continue;
     }
     const uint4* w_row = weight + tok * local_vecs;
     for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {
@@ -1225,7 +1228,8 @@ __global__ void __launch_bounds__(1024, 1)
   for (int32_t r = blockIdx.x; r < chunk_rows; r += gridDim.x) {
     const int64_t tok = static_cast<int64_t>(ids[r]);
     if (tok < 0 || tok >= vocab_size) {
-      __trap();
+      musa_report_device_error();
+      continue;
     }
     const uint4* w_row = weight + tok * local_vecs;
     for (int32_t c = threadIdx.x; c < local_vecs; c += blockDim.x) {

@@ -74,6 +74,7 @@ cc_test(
     :batch
     GTest::gtest_main
     $<$<BOOL:${USE_MLU}>:torch_mlu>
+    $<$<BOOL:${USE_MUSA}>:torch_musa>
     $<$<BOOL:${USE_NPU}>:torch_npu>
 )
 target_link_libraries(batch_packed_input_test

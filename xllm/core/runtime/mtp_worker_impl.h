@@ -16,10 +16,12 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -198,6 +200,13 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void apply_prefill_pcp_draft(const PrefillPcpPlan& plan,
                                const PcpHiddenLayout& target_hidden_layout,
                                ForwardInput& prefill_input) const;
+  void assign_draft_extend_indices(SamplingParameters& sampling,
+                                   bool graph,
+                                   int32_t num_sequences,
+                                   int32_t prefix_width,
+                                   int32_t num_query_tokens,
+                                   const std::vector<int32_t>& selected,
+                                   const torch::TensorOptions& idx_options);
 
  protected:
   // Rejection sampling produces accepted state on the compute stream.  Keep
@@ -226,6 +235,11 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // get_embedding_placeholder_size() falls back to it for the placeholder width
   // when impl_ is unavailable.
   int32_t embedding_size_ = 0;
+
+  using DraftArangeKey =
+      std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
+  std::map<DraftArangeKey, std::pair<torch::Tensor, torch::Tensor>>
+      draft_arange_cache_;
 
 #if defined(USE_NPU)
   torch::Tensor graph_token_ids_;

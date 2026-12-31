@@ -360,6 +360,30 @@ def _broadcast(value: torch.Tensor, group: dist.ProcessGroup, src_rank: int) -> 
         value.copy_(buffer)
 
 
+def can_graph_tp_argmax(device: torch.device, rows: int, local_vocab: int, dtype: torch.dtype, world_size: int) -> bool:
+    if world_size <= 1:
+        return True
+    if not _is_musa_device(device):
+        return False
+    try:
+        group = _group("tp", device)
+    except RuntimeError:
+        return False
+    communicator, reducer = _ipc_tp_reducer(device, group)
+    if communicator is None or reducer is None:
+        return False
+    if world_size == 2 and hasattr(communicator, "ipc_argmax_reduce") and 0 < rows <= 256:
+        return True
+    return (
+        dtype == torch.bfloat16
+        and local_vocab <= (1 << 24)
+        and 0 < rows <= communicator.max_rows
+        and 5 * world_size <= communicator.hidden
+        and communicator.world_size == world_size
+        and 0 <= communicator.rank < world_size
+    )
+
+
 def tp_argmax(logits: torch.Tensor, world_size: int) -> torch.Tensor:
     """Exchange local score bits and IDs instead of the full vocabulary."""
     if logits.ndim != 2 or logits.shape[1] == 0 or world_size < 1:

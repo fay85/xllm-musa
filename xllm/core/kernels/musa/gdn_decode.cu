@@ -35,6 +35,7 @@ limitations under the License.
 
 #include "core/common/macros.h"
 #include "core/kernels/musa/gdn_ops.h"
+#include "core/kernels/musa/musa_device_error.cuh"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
 #include "core/kernels/musa/skinny_gemm.cuh"
@@ -2311,7 +2312,7 @@ __global__ void fused_gdn_decode_kernel(
   }
 
   if (slot >= num_state_slots) {
-    __trap();
+    musa_report_device_error();
     return;
   }
 
@@ -2486,14 +2487,14 @@ __global__ void __launch_bounds__(kFusedGdnH128Threads, 1)
   if (checkpoint_indices != nullptr) {
     const int64_t accepted = accepted_tokens[batch];
     if (accepted < 1 || accepted > seq_len) {
-      __trap();
+      musa_report_device_error();
       return;
     }
     slot = checkpoint_indices[batch * seq_len + accepted - 1];
     for (int64_t token = 0; token < seq_len; ++token) {
       const int64_t checkpoint = checkpoint_indices[batch * seq_len + token];
       if (checkpoint < 0 || checkpoint >= num_state_slots) {
-        __trap();
+        musa_report_device_error();
         return;
       }
     }
@@ -2518,7 +2519,7 @@ __global__ void __launch_bounds__(kFusedGdnH128Threads, 1)
   // Negative slots are graph padding. Other invalid slots must fail before
   // accessing state; CUDA_KERNEL_ASSERT is disabled by Torch-MUSA.
   if (slot >= num_state_slots) {
-    __trap();
+    musa_report_device_error();
     return;
   }
 
@@ -3090,7 +3091,8 @@ __global__ void __launch_bounds__(kConvVerifyCheckThreads)
   const int64_t slot = state_indices[row];
   if (slot >= 0 && invalid_conv_verify_row(
                        slot, accepted[row], num_state_slots, token_count)) {
-    __trap();
+    musa_report_device_error();
+    return;
   }
 }
 
@@ -3118,7 +3120,7 @@ __global__ void causal_conv_spec_verify_kernel(const Scalar* input,
   const int64_t acc = accepted[row];
   if (blockIdx.x == 0 && threadIdx.x == 0 && slot >= 0 &&
       invalid_conv_verify_row(slot, acc, num_state_slots, token_count)) {
-    __trap();
+    musa_report_device_error();
   }
   const int64_t channel =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;

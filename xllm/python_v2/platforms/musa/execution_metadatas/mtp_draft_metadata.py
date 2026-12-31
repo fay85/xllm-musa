@@ -86,10 +86,12 @@ class MtpDraftMetadataBuilder:
         key = next(cache.key for cache in normalize_layer_caches(caches) if cache.key is not None)
         self._page_size = key.shape[1]
 
-    def build(self, input_batch: InputBatch, metadata: object | None) -> MtpDraftMetadata:
+    def _validate_inputs(
+        self, input_batch: InputBatch, metadata: object | None
+    ) -> tuple[torch.Tensor | None, int, int]:
         sampling = cast("_DraftSampling | MtpDraftMetadata | None", input_batch.sampling)
         if sampling is None:
-            return MtpDraftMetadata(None, 1)
+            return None, 1, 0
         if not isinstance(sampling, MtpDraftMetadata) and (
             not sampling.is_unconstrained_greedy or sampling.return_confidence
         ):
@@ -114,6 +116,29 @@ class MtpDraftMetadataBuilder:
         maximum = max(lengths) + steps - 1
         if maximum > min(self._max_model_len, metadata.block_table.shape[1] * self._page_size):
             raise ValueError("Recursive MTP block table must cover every draft step")
+        return selected, steps, maximum
+
+    def _validate_for_persistent(
+        self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not isinstance(persistent_metadata, MtpDraftMetadata):
+            raise TypeError("Recursive MTP received invalid graph metadata")
+        src_sel, steps, _ = self._validate_inputs(input_batch, metadata)
+        if src_sel is None:
+            if persistent_metadata.selected_rows is not None or persistent_metadata.num_steps != 1:
+                raise ValueError("MTP graph sampling mode must match capture")
+            return None, None
+        selected = persistent_metadata.selected_rows
+        if selected is None or persistent_metadata.num_steps != steps:
+            raise ValueError("MTP graph sampling mode must match capture")
+        if src_sel.numel() > selected.numel():
+            raise ValueError("MTP selected-row count exceeds graph capacity")
+        return src_sel, selected
+
+    def build(self, input_batch: InputBatch, metadata: object | None) -> MtpDraftMetadata:
+        selected, steps, maximum = self._validate_inputs(input_batch, metadata)
+        if selected is None:
+            return MtpDraftMetadata(None, 1)
         return MtpDraftMetadata(selected.to(device=input_batch.input_ids.device, dtype=torch.long), steps, maximum)
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: object | None) -> MtpDraftMetadata:
@@ -129,16 +154,29 @@ class MtpDraftMetadataBuilder:
             source.selected_rows.new_full((rows // prefix_width,), -1), source.num_steps, self._max_model_len
         )
 
+    def prepare_fused_update(
+        self,
+        persistent_metadata: object,
+        input_batch: InputBatch,
+        metadata: object | None,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        src_sel, dst_sel = self._validate_for_persistent(persistent_metadata, input_batch, metadata)
+        if (
+            src_sel is None
+            or dst_sel is None
+            or src_sel.device != device
+            or not src_sel.is_contiguous()
+            or not dst_sel.is_contiguous()
+        ):
+            return None
+        return src_sel, dst_sel
+
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
-        if not isinstance(persistent_metadata, MtpDraftMetadata):
-            raise TypeError("Recursive MTP received invalid graph metadata")
-        source = self.build(input_batch, metadata)
-        selected = persistent_metadata.selected_rows
-        if (selected is None) != (source.selected_rows is None) or persistent_metadata.num_steps != source.num_steps:
-            raise ValueError("MTP graph sampling mode must match capture")
-        if selected is not None:
-            count = source.selected_rows.numel()
-            if count > selected.numel():
-                raise ValueError("MTP selected-row count exceeds graph capacity")
-            selected[:count].copy_(source.selected_rows)
+        src_sel, selected = self._validate_for_persistent(persistent_metadata, input_batch, metadata)
+        if src_sel is None or selected is None:
+            return
+        count = src_sel.numel()
+        selected[:count].copy_(src_sel)
+        if count < selected.numel():
             selected[count:].fill_(-1)

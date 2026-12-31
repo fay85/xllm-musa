@@ -30,6 +30,7 @@ cc_library(
     $<$<BOOL:${USE_MUSA}>:musa/musa_csrc_guards.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_batch_memcpy.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_host_memory.h>
+    $<$<BOOL:${USE_MUSA}>:musa/musa_pinned_staging.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_utils.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_layer_synchronizer.h>
     $<$<BOOL:${USE_MUSA}>:musa/musa_watchdog_capture_guard.h>

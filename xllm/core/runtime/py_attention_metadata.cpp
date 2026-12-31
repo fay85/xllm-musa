@@ -203,6 +203,9 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::uses_windowed_kv_cache)
       .def_property_readonly("is_graph_warmup",
                              &PyAttentionMetadataView::is_graph_warmup)
+      .def_property_readonly(
+          "should_precompute_verify_greedy_tokens",
+          &PyAttentionMetadataView::should_precompute_verify_greedy_tokens)
       .def_property_readonly(/*name=*/"num_speculative_tokens",
                              &PyAttentionMetadataView::num_speculative_tokens)
       .def_property_readonly("is_dummy", &PyAttentionMetadataView::is_dummy);
@@ -270,6 +273,8 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   dsv41_cache_only_prefill_ = params.dsv41_cache_only_prefill;
   dsv41_fused_linear_draft_ = params.dsv41_fused_linear_draft;
   is_graph_warmup_ = params.meta.is_graph_warmup;
+  should_precompute_verify_greedy_tokens_ =
+      params.meta.should_precompute_verify_greedy_tokens;
   if (params.has_verification_queries()) {
     spec_verify_request_ids_ = params.embedding.request_ids;
   }
@@ -749,6 +754,10 @@ bool PyAttentionMetadataView::uses_windowed_kv_cache() const {
 
 bool PyAttentionMetadataView::is_graph_warmup() const {
   return is_graph_warmup_;
+}
+
+bool PyAttentionMetadataView::should_precompute_verify_greedy_tokens() const {
+  return should_precompute_verify_greedy_tokens_;
 }
 
 bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }

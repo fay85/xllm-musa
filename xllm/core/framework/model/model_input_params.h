@@ -44,12 +44,12 @@ limitations under the License.
 #include "platform/dcu/dcu_layer_synchronizer.h"
 #endif
 #if defined(USE_MUSA)
+#include "core/framework/model/musa_pinned_staging.h"
 #include "platform/musa/musa_layer_synchronizer.h"
 #endif
 
 #include "core/framework/model/model_sampling_input.h"
 #include "core/framework/model/mtp_topk_state.h"
-#include "core/framework/model/musa_pinned_staging.h"
 #include "core/framework/model/typed_block_tables.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/platform/platform.h"
@@ -300,10 +300,12 @@ struct AttentionInput {
       return true;
     }
 
-    if (musa_pinned_staging::try_stage_attention_entries(
+#if defined(USE_MUSA)
+    if (reuse_policy == BufferReusePolicy::COPY_ON_WRITE &&
+        musa_pinned_staging::try_stage_attention_entries(
             entries,
             total_bytes,
-            reuse_policy == BufferReusePolicy::FIXED_CAPACITY,
+            /*fixed_capacity=*/false,
             target_device,
             attention_host_buffer,
             attention_device_buffer,
@@ -312,6 +314,7 @@ struct AttentionInput {
             [this]() { detach_attention_buffer_if_shared(); })) {
       return true;
     }
+#endif
     if (reuse_policy == BufferReusePolicy::COPY_ON_WRITE) {
       detach_attention_buffer_if_shared();
     }
@@ -536,6 +539,8 @@ struct BatchInputMeta {
   // dispatch even when a Worker persists across a Master restart.
   uint64_t batch_log_producer_id = 0;
   bool is_graph_warmup = false;
+  mutable bool should_precompute_verify_greedy_tokens = false;
+  bool has_identity_token_selection = false;
   int32_t num_speculative_tokens = 0;
   // Local MTP scheduling metadata; Python owns the cross-step top-k state.
   int32_t mtp_draft_step = 0;

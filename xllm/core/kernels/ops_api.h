@@ -319,4 +319,6 @@ void causal_conv1d_out(const torch::Tensor& output,
                        int64_t pad_slot_id,
                        int64_t run_mode);
 
+torch::Tensor concat_row_slices(const std::vector<torch::Tensor>& slices);
+
 }  // namespace xllm::kernel

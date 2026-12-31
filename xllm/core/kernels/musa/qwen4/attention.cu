@@ -25,6 +25,7 @@ limitations under the License.
 #include <tuple>
 #include <type_traits>
 
+#include "core/kernels/musa/musa_device_error.cuh"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/qwen4/kernel_utils.cuh"
 
@@ -307,7 +308,8 @@ __global__ void __launch_bounds__(256) mtp_prepare_draft_step_metadata_kernel(
     const int32_t blk = idx - b * max_blocks;
     const int64_t raw_sel = static_cast<int64_t>(selected_rows[b]);
     if (raw_sel >= bt_rows) {
-      __trap();
+      musa_report_device_error();
+      continue;
     }
     const int64_t sel = raw_sel < 0 ? 0 : raw_sel;
     table_out[idx] = block_table[sel * bt_row_stride + blk];
@@ -320,7 +322,8 @@ __global__ void __launch_bounds__(256) mtp_prepare_draft_step_metadata_kernel(
     const int32_t b = idx - s * batch;
     const int64_t raw_sel = static_cast<int64_t>(selected_rows[b]);
     if (raw_sel >= pos_cols) {
-      __trap();
+      musa_report_device_error();
+      continue;
     }
     const int64_t sel = raw_sel < 0 ? 0 : raw_sel;
     for (int32_t pr = 0; pr < pos_rows; ++pr) {
@@ -334,13 +337,15 @@ __global__ void __launch_bounds__(256) mtp_prepare_draft_step_metadata_kernel(
       slots_out[idx] = -1;
     } else {
       if (raw_sel >= bt_rows) {
-        __trap();
+        musa_report_device_error();
+        continue;
       }
       const int64_t len = static_cast<int64_t>(
           lengths[static_cast<int64_t>(s) * len_step_stride +
                   static_cast<int64_t>(b) * len_req_stride]);
       if (len < 1 || len > max_valid_len) {
-        __trap();
+        musa_report_device_error();
+        continue;
       }
       const int64_t cache_pos = len - 1;
       const int64_t page_idx = cache_pos / page_size;

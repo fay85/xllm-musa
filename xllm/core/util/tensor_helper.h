@@ -443,14 +443,9 @@ inline torch::Tensor get_tensor_from_blob(const std::vector<int64_t>& dims,
   CHECK(owner.defined())
       << "get_tensor_from_blob requires a valid owner tensor";
 
-#if defined(USE_CUDA) || defined(USE_DCU)
-  constexpr auto device_type = torch::kCUDA;
-#else
-  constexpr auto device_type = torch::kPrivateUse1;
-#endif
   const auto options = torch::TensorOptions()
                            .dtype(dtype)
-                           .device(device_type)
+                           .device(owner.device())
                            .requires_grad(/*requires_grad=*/false);
   auto owner_ref = owner;
   auto deleter = [owner_ref](void*) {};

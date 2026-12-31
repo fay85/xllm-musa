@@ -113,6 +113,7 @@ def _attention_metadata_view(metadata: object) -> AttentionMetadataView:
         is_prefill=is_prefill,
         is_chunked_prefill=is_chunked_prefill,
         is_spec_verify=is_spec_verify,
+        should_precompute_verify_greedy_tokens=bool(getattr(metadata, "should_precompute_verify_greedy_tokens", False)),
         use_dflash_proposal_attention=bool(getattr(metadata, "use_dflash_proposal_attention", False)),
         q_cu_seq_lens_host_values=q_cu_seq_lens_host,
         kv_seq_lens_host_values=kv_seq_lens_host,

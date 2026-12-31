@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -30,9 +30,25 @@ from xllm.python_v2.platforms.musa.ops.attention.fa3_kernels import (
     SINGLE_SPLIT_DECODE_MAX_LEN,
     fp8_decode_fa3_params,
     get_fa3_scheduler_metadata,
+    make_fa3_scheduler_updater,
 )
 from xllm.python_v2.platforms.musa.ops.cache import normalize_layer_caches
 from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
+
+
+@dataclass(frozen=True, slots=True)
+class FusedPagedAttentionUpdate:
+    src_block_table: torch.Tensor
+    src_slot_mapping: torch.Tensor
+    src_kv_seq_lens: torch.Tensor
+    dst_block_table: torch.Tensor
+    dst_slot_mapping: torch.Tensor
+    dst_kv_seq_lens: torch.Tensor
+    query_width: int
+    clear_block_table_tail: bool
+    requests: int
+    request_capacity: int
+    lengths: tuple[int, ...]
 
 
 @dataclass(slots=True)
@@ -64,6 +80,10 @@ class PagedAttentionMetadata:
     # Later MTP steps each keep the KV lengths and FA3 plan the captured kernel reads.
     draft_step_lengths_buffer: torch.Tensor | None = None
     draft_step_schedulers: tuple[torch.Tensor, ...] = ()
+    graph_scheduler_updater: Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None] | None = None
+    draft_step_scheduler_updaters: tuple[Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None], ...] = ()
+    in_graph_draft_schedulers: bool = False
+    should_precompute_verify_greedy_tokens: bool = False
     decode_plans: dict[tuple[object, ...], tuple[torch.Tensor, int]] = field(default_factory=dict, init=False)
     _last_update_requests: int = field(default=-1, repr=False, compare=False)
 
@@ -138,18 +158,29 @@ class PagedAttentionMetadataBuilder:
         heads = int(config.get("n_kv_heads", config.get("num_key_value_heads", 0)))
         query_heads = int(config.get("n_heads", config.get("num_attention_heads", 0)))
         dim = int(config.get("head_dim", int(config.get("hidden_size", 0)) // max(query_heads, 1)))
-        if tp <= 0 or heads <= 0 or dim <= 0 or (heads >= tp and heads % tp) or (heads < tp and tp % heads):
+        if (
+            tp <= 0
+            or heads <= 0
+            or dim <= 0
+            or query_heads < 0
+            or (heads >= tp and heads % tp)
+            or (heads < tp and tp % heads)
+        ):
+            raise ValueError("Invalid MUSA paged attention head geometry")
+        sharded_kv = max(1, heads // tp)
+        sharded_q = max(1, query_heads // tp) if query_heads > 0 else 0
+        if query_heads > 0 and ((query_heads >= tp and query_heads % tp) or sharded_q % sharded_kv != 0):
             raise ValueError("Invalid MUSA paged attention head geometry")
         maximum = int(config.get("max_model_len", config.get("max_position_embeddings", 262144)))
         if maximum <= 0:
             raise ValueError("max_model_len must be positive")
         return cls(
             ids,
-            max(1, heads // tp),
+            sharded_kv,
             dim,
             maximum,
             query_width=int(config.get("query_width", 1)),
-            num_heads=max(1, query_heads // tp) if query_heads > 0 else 0,
+            num_heads=sharded_q,
         )
 
     def bind_kv_caches(self, caches: Sequence[object]) -> None:
@@ -257,6 +288,64 @@ class PagedAttentionMetadataBuilder:
             and (metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)),
         )
 
+    def _make_graph_scheduler_updater(
+        self,
+        kv_seq_lens: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+    ) -> Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None] | None:
+        requests = kv_seq_lens.numel()
+        kv_heads, head_dim = self._geometry
+        width = self._query_width
+        pack_gqa, num_splits = (
+            fp8_decode_fa3_params(requests) if width == 1 and self._kv_dtype == torch.float8_e4m3fn else (None, 0)
+        )
+        return make_fa3_scheduler_updater(
+            batch_size=requests,
+            max_seqlen_q=width,
+            max_seqlen_k=max(self._max_model_len, width),
+            num_heads_q=self._num_heads,
+            num_heads_kv=kv_heads,
+            headdim=head_dim,
+            headdim_v=head_dim,
+            qkv_dtype=self._kv_dtype,
+            cu_seqlens_q=cu_seqlens if width > 1 else None,
+            page_size=self._page_size,
+            causal=True,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+        )
+
+    def _refresh_main_graph_scheduler(
+        self,
+        persistent_metadata: PagedAttentionMetadata,
+        lengths: tuple[int, ...] | None,
+    ) -> None:
+        if not persistent_metadata.needs_graph_scheduler or persistent_metadata.graph_scheduler is None:
+            return
+        max_seq_len = max(lengths) if lengths else None
+        if persistent_metadata.graph_scheduler_updater is not None:
+            width = self._query_width
+            eff_max_k = max(max_seq_len or self._max_model_len, width)
+            num_splits: int | None = None
+            if not (width == 1 and self._kv_dtype == torch.float8_e4m3fn):
+                single_split = width == 1 and max_seq_len is not None and max_seq_len <= SINGLE_SPLIT_DECODE_MAX_LEN
+                num_splits = 1 if single_split else 0
+            persistent_metadata.graph_scheduler_updater(
+                persistent_metadata.kv_seq_lens,
+                persistent_metadata.graph_scheduler,
+                eff_max_k,
+                num_splits,
+            )
+            return
+        fresh = self._build_graph_scheduler(
+            persistent_metadata.kv_seq_lens,
+            persistent_metadata.cu_seqlens,
+            max_seq_len=max_seq_len,
+        )
+        if fresh is None or fresh.shape != persistent_metadata.graph_scheduler.shape:
+            raise ValueError("FA3 graph scheduler shape changed during replay")
+        persistent_metadata.graph_scheduler.copy_(fresh)
+
     def _build_graph_scheduler(
         self,
         kv_seq_lens: torch.Tensor,
@@ -309,8 +398,34 @@ class PagedAttentionMetadataBuilder:
         kv_seq_lens = torch.full((requests,), width, dtype=torch.int32, device=device)
         cu_seqlens = torch.arange(requests + 1, dtype=torch.int32, device=device) * width
         graph_scheduler = self._build_graph_scheduler(kv_seq_lens, cu_seqlens)
+        graph_scheduler_updater = (
+            self._make_graph_scheduler_updater(kv_seq_lens, cu_seqlens)
+            if graph_scheduler is not None and device.type == "musa"
+            else None
+        )
+        if graph_scheduler_updater is not None and width == 1 and self._kv_dtype != torch.float8_e4m3fn:
+            single_sched = self._build_graph_scheduler(
+                kv_seq_lens, cu_seqlens, max_seq_len=min(SINGLE_SPLIT_DECODE_MAX_LEN, self._max_model_len)
+            )
+            if single_sched is None or graph_scheduler is None or single_sched.shape != graph_scheduler.shape:
+                graph_scheduler_updater = None
         draft_step_lengths, draft_step_schedulers = self._allocate_draft_step_schedulers(
             input_batch, graph_scheduler, cu_seqlens
+        )
+        raw_draft_updaters = (
+            tuple(self._make_graph_scheduler_updater(held, cu_seqlens) for held in draft_step_lengths.unbind())
+            if draft_step_lengths is not None and draft_step_schedulers and device.type == "musa"
+            else ()
+        )
+        all_draft_inplace = bool(raw_draft_updaters) and all(u is not None for u in raw_draft_updaters)
+        draft_step_scheduler_updaters = (
+            tuple(u for u in raw_draft_updaters if u is not None) if all_draft_inplace else ()
+        )
+        in_graph_draft_schedulers = (
+            bool(draft_step_schedulers)
+            and all_draft_inplace
+            and device.type == "musa"
+            and hasattr(torch.ops.xllm_ops, "qwen4_update_mtp_draft_step_lengths")
         )
         return self.metadata_type(
             self._caches,
@@ -328,7 +443,87 @@ class PagedAttentionMetadataBuilder:
             graph_scheduler_usage=_GraphSchedulerUsage() if graph_scheduler is not None else None,
             draft_step_lengths_buffer=draft_step_lengths,
             draft_step_schedulers=draft_step_schedulers,
+            graph_scheduler_updater=graph_scheduler_updater,
+            draft_step_scheduler_updaters=draft_step_scheduler_updaters,
+            in_graph_draft_schedulers=in_graph_draft_schedulers,
         )
+
+    def prepare_fused_update(
+        self,
+        persistent_metadata: object,
+        input_batch: InputBatch,
+        metadata: object | None,
+        device: torch.device,
+    ) -> FusedPagedAttentionUpdate | None:
+        if not isinstance(persistent_metadata, PagedAttentionMetadata) or not isinstance(
+            metadata, AttentionMetadataView
+        ):
+            return None
+        if input_batch.is_dummy:
+            return None
+        bt, slots, kv = metadata.block_table, metadata.slot_mapping, metadata.kv_seq_lens
+        if (
+            bt is None
+            or kv is None
+            or bt.device != device
+            or slots.device != device
+            or kv.device != device
+            or bt.dtype != torch.int32
+            or slots.dtype != torch.int32
+            or kv.dtype != torch.int32
+            or not bt.is_contiguous()
+            or not slots.is_contiguous()
+            or not kv.is_contiguous()
+            or bt.ndim != 2
+        ):
+            return None
+        width = self._query_width
+        widths = input_batch.num_scheduled_tokens
+        if not widths or any(w != width for w in widths):
+            return None
+        if not metadata.is_spec_verify and (
+            metadata.is_prefill or metadata.is_chunked_prefill or any(input_batch.is_prefilling)
+        ):
+            return None
+        lengths = self._resolve_and_validate_host_lengths(input_batch, metadata, widths, False, bt)
+        requests = bt.shape[0]
+        request_capacity = persistent_metadata.kv_seq_lens.numel()
+        if requests > request_capacity or bt.shape[1] > self._max_blocks:
+            return None
+        if slots.shape != (input_batch.num_tokens,) or kv.shape != (requests,):
+            return None
+        if persistent_metadata.block_table is None:
+            return None
+        prev_requests = persistent_metadata._last_update_requests
+        shrink = requests < request_capacity and (prev_requests == -1 or requests < prev_requests)
+        bt_rows = request_capacity if shrink else requests
+        if bt.shape[1] > persistent_metadata.block_table.shape[1] or persistent_metadata.block_table.shape[0] < bt_rows:
+            return None
+        return FusedPagedAttentionUpdate(
+            src_block_table=bt,
+            src_slot_mapping=slots,
+            src_kv_seq_lens=kv,
+            dst_block_table=persistent_metadata.block_table,
+            dst_slot_mapping=persistent_metadata.slot_mapping,
+            dst_kv_seq_lens=persistent_metadata.kv_seq_lens,
+            query_width=width,
+            clear_block_table_tail=shrink,
+            requests=requests,
+            request_capacity=request_capacity,
+            lengths=lengths,
+        )
+
+    def finish_fused_update(
+        self,
+        persistent_metadata: PagedAttentionMetadata,
+        input_batch: InputBatch,
+        update: FusedPagedAttentionUpdate,
+    ) -> None:
+        persistent_metadata.kv_lengths = update.lengths if update.requests == update.request_capacity else None
+        persistent_metadata._last_update_requests = update.requests
+        self._refresh_main_graph_scheduler(persistent_metadata, update.lengths)
+        if persistent_metadata.draft_step_schedulers and not persistent_metadata.in_graph_draft_schedulers:
+            self._refresh_draft_step_schedulers(persistent_metadata, input_batch)
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:
         if not isinstance(persistent_metadata, PagedAttentionMetadata) or not persistent_metadata.is_graph:
@@ -363,8 +558,8 @@ class PagedAttentionMetadataBuilder:
         if block_table.shape[1] > self._max_blocks:
             raise ValueError("Paged attention block table exceeds graph capacity")
         requests = block_table.shape[0]
-        capacity_reqs = persistent_metadata.kv_seq_lens.numel()
-        if requests > capacity_reqs:
+        request_capacity = persistent_metadata.kv_seq_lens.numel()
+        if requests > request_capacity:
             raise ValueError("Paged attention block table exceeds graph capacity")
         kv = None
         if not dummy:
@@ -376,7 +571,7 @@ class PagedAttentionMetadataBuilder:
             if kv.shape != (requests,):
                 raise ValueError("Paged attention requires one KV length per query")
         prev_requests = persistent_metadata._last_update_requests
-        shrink = requests < capacity_reqs and (prev_requests == -1 or requests < prev_requests)
+        shrink = requests < request_capacity and (prev_requests == -1 or requests < prev_requests)
         if shrink:
             persistent_metadata.block_table[requests:].zero_()
         update_paged = getattr(torch.ops.xllm_ops, "qwen4_update_paged_decode_metadata", None)
@@ -401,18 +596,10 @@ class PagedAttentionMetadataBuilder:
                 persistent_metadata.kv_seq_lens[:requests].fill_(self._query_width)
             else:
                 persistent_metadata.kv_seq_lens[:requests].copy_(kv)
-        persistent_metadata.kv_lengths = lengths if not dummy and requests == capacity_reqs else None
+        persistent_metadata.kv_lengths = lengths if not dummy and requests == request_capacity else None
         persistent_metadata._last_update_requests = requests
-        if persistent_metadata.needs_graph_scheduler:
-            fresh = self._build_graph_scheduler(
-                persistent_metadata.kv_seq_lens,
-                persistent_metadata.cu_seqlens,
-                max_seq_len=max(lengths) if lengths else None,
-            )
-            if fresh is None or fresh.shape != persistent_metadata.graph_scheduler.shape:
-                raise ValueError("FA3 graph scheduler shape changed during replay")
-            persistent_metadata.graph_scheduler.copy_(fresh)
-        if persistent_metadata.draft_step_schedulers:
+        self._refresh_main_graph_scheduler(persistent_metadata, lengths)
+        if persistent_metadata.draft_step_schedulers and not persistent_metadata.in_graph_draft_schedulers:
             self._refresh_draft_step_schedulers(persistent_metadata, input_batch)
 
     def _allocate_draft_step_schedulers(
@@ -470,6 +657,13 @@ class PagedAttentionMetadataBuilder:
             offsets = torch.arange(1, steps, device=kv.device, dtype=kv.dtype)
             lengths[:, : selected.numel()].copy_(mtp_step_kv_lengths(kv, selected, offsets[:, None]))
         if not persistent_metadata.needs_graph_scheduler:
+            return
+        updaters = persistent_metadata.draft_step_scheduler_updaters
+        if updaters:
+            for held, destination, updater in zip(
+                persistent_metadata.draft_step_lengths, schedulers, updaters, strict=True
+            ):
+                updater(held, destination, None, None)
             return
         for held, destination in zip(persistent_metadata.draft_step_lengths, schedulers, strict=True):
             fresh = self._build_graph_scheduler(held, persistent_metadata.cu_seqlens)

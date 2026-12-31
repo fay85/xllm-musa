@@ -17,9 +17,11 @@
 import importlib.metadata
 import inspect
 import json
+import math
 import os
 import sys
 import threading
+from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 
@@ -351,3 +353,146 @@ def packed_prefill_attention(
         window_size=window_size,
         **({"out": out} if out is not None else {}),
     )
+
+
+def make_fa3_scheduler_updater(
+    *,
+    batch_size: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads_q: int,
+    num_heads_kv: int,
+    headdim: int,
+    headdim_v: int,
+    qkv_dtype: torch.dtype,
+    page_size: int,
+    causal: bool,
+    num_splits: int,
+    cu_seqlens_q: torch.Tensor | None = None,
+    window_size: tuple[int, int] | None = None,
+    pack_gqa: bool | None = None,
+) -> Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None] | None:
+    """Build a cached closure writing FA3 scheduler metadata in place, or None if unsupported."""
+    del page_size
+    if (
+        batch_size <= 0
+        or max_seqlen_q <= 0
+        or max_seqlen_k <= 0
+        or num_heads_q <= 0
+        or num_heads_kv <= 0
+        or num_heads_q % num_heads_kv != 0
+        or headdim <= 0
+        or headdim_v <= 0
+    ):
+        raise ValueError("Invalid FA3 scheduler geometry")
+    if window_size is not None:
+        return None
+    try:
+        from mate.execution_context import skip_kernel_launch_if_dry_run
+        from mate.jit.attention.fmha.fmha_get_metadata import (
+            _FP8_DTYPES,
+            _fmha_metadata_module,
+            _get_metadata_kernel_config,
+            _resolve_mask,
+            dtype_torch2mutlass_map,
+        )
+    except (ImportError, AttributeError):
+        logger.debug("In-place FA3 scheduler updater unavailable from MATE backend", exc_info=True)
+        return None
+    if qkv_dtype not in dtype_torch2mutlass_map:
+        return None
+
+    is_causal, is_local, window_size_left, window_size_right = _resolve_mask(
+        seqlen_q=max_seqlen_q,
+        seqlen_k=max_seqlen_k,
+        is_causal=causal,
+        window_size_left=-1,
+        window_size_right=-1,
+        attention_chunk=0,
+    )
+    qhead_per_kvhead = num_heads_q // num_heads_kv
+    element_size = qkv_dtype.itemsize
+    (
+        tile_m,
+        tile_n,
+        _stages_k,
+        _stages_v,
+        _headdim_rounded,
+        _headdim_v_rounded,
+        _consumers_qk,
+        _consumers_pv,
+        _tile_head_dim,
+        enable_packgqa,
+    ) = _get_metadata_kernel_config(
+        max_seqlen_q,
+        qhead_per_kvhead,
+        headdim,
+        headdim_v,
+        element_size,
+        pack_gqa,
+        False,
+        qkv_dtype in _FP8_DTYPES,
+        False,
+    )
+    num_warps = min(math.ceil(batch_size / 31), 32)
+    constexpr_dict = {
+        "has_cu_seqlens_q": cu_seqlens_q is not None,
+        "has_cu_seqlens_k": False,
+        "has_seqused_q": False,
+        "has_seqused_k": True,
+        "has_cu_seqlens_k_new": False,
+        "has_leftpad_k": False,
+        "is_causal": is_causal,
+        "is_local": is_local,
+        "is_packgqa": enable_packgqa,
+        "head_ratio": qhead_per_kvhead,
+        "element_size": element_size,
+        "sort": True,
+        "num_warps": num_warps,
+        "element": dtype_torch2mutlass_map[qkv_dtype],
+    }
+    dispatch_name, mod = _fmha_metadata_module(constexpr_dict)
+    fmha_metadata_impl = mod.get_function(dispatch_name)
+
+    def _update_inplace(
+        kv_seq_lens: torch.Tensor,
+        out_scheduler: torch.Tensor,
+        max_seqlen_k_override: int | None = None,
+        num_splits_override: int | None = None,
+    ) -> None:
+        if skip_kernel_launch_if_dry_run():
+            return
+        if not kv_seq_lens.is_contiguous() or not out_scheduler.is_contiguous():
+            raise ValueError("FA3 in-place scheduler updater requires contiguous tensors")
+        if kv_seq_lens.numel() != batch_size:
+            raise ValueError("FA3 in-place scheduler updater batch_size mismatch")
+        eff_max_k = max_seqlen_k if max_seqlen_k_override is None else max_seqlen_k_override
+        if eff_max_k <= 0 or eff_max_k > max_seqlen_k:
+            raise ValueError("FA3 in-place scheduler updater max_seqlen_k_override out of range")
+        eff_splits = num_splits if num_splits_override is None else num_splits_override
+        seqused_k = kv_seq_lens
+        fmha_metadata_impl(
+            batch_size,
+            num_heads_q,
+            num_heads_kv,
+            headdim,
+            headdim_v,
+            max_seqlen_q,
+            eff_max_k,
+            0,
+            cu_seqlens_q,
+            None,
+            None,
+            seqused_k,
+            None,
+            window_size_left,
+            window_size_right,
+            None,
+            out_scheduler,
+            eff_splits,
+            tile_m,
+            tile_n,
+            0,
+        )
+
+    return _update_inplace

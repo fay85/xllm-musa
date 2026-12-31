@@ -43,6 +43,9 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#if defined(USE_MUSA)
+#include "core/framework/model/musa_pinned_staging.h"
+#endif
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/constraint/draft_validation.h"
@@ -52,6 +55,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/draft_config.h"
+#include "core/kernels/ops_api.h"
 #include "core/util/seq_lens.h"
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
@@ -2083,6 +2087,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   validate_input.skip_sampling_for_logits_only = true;
   validate_input.runtime_.metadata_ready_event.reset();
   validate_input.runtime_.device_tensors_ready = false;
+  validate_input.input_params.meta.has_identity_token_selection = false;
   auto& input_params = validate_input.input_params;
   input_params.embedding.input_embedding = torch::Tensor();
   const auto token_options = validate_input.token_ids.options();
@@ -2127,6 +2132,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     }
     sampling.selected_token_idxes = mtp_validate_greedy_indices_;
     sampling.sample_idxes = mtp_validate_greedy_indices_;
+    input_params.meta.has_identity_token_selection = true;
 #endif
   } else {
     prepare_verify_sampling(validate_input);
@@ -2140,7 +2146,16 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     input_params.num_accepted_tokens_host.assign(accepted.begin(),
                                                  accepted.end());
     if (!use_explicit_spec_verify_replay_update) {
+#if defined(USE_MUSA)
+      if (!musa_pinned_staging::try_stage_int32_vector(
+              accepted, token_options, input_params.num_accepted_tokens)) {
+        input_params.num_accepted_tokens =
+            make_pinned_cpu_tensor(accepted).to(token_options,
+                                                /*non_blocking=*/true);
+      }
+#else
       input_params.num_accepted_tokens = torch::tensor(accepted, token_options);
+#endif
     }
   }
 
@@ -2531,8 +2546,7 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
   input_params.attention.rebuild_device_buffer(device_);
   if (!device_template) {
     input_params.embedding.input_embedding =
-        embeddings.size() == 1 ? embeddings.front().contiguous()
-                               : torch::cat(embeddings);
+        xllm::kernel::concat_row_slices(embeddings);
     check_draft_input_embedding(input_params.embedding.input_embedding,
                                 /*phase=*/"draft extend");
   }
@@ -2544,6 +2558,53 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
   const auto idx_options = sampling.selected_token_idxes.defined()
                                ? sampling.selected_token_idxes.options()
                                : torch::dtype(torch::kInt).device(device_);
+  assign_draft_extend_indices(sampling,
+                              graph,
+                              num_sequences,
+                              prefix_width,
+                              num_query_tokens,
+                              selected,
+                              idx_options);
+  extend_input.runtime_.device_tensors_ready = true;
+  extend_input.runtime_.metadata_ready_event =
+      prepare_stream_->record_event_or_sync();
+}
+
+void MTPWorkerImpl::assign_draft_extend_indices(
+    SamplingParameters& sampling,
+    bool graph,
+    int32_t num_sequences,
+    int32_t prefix_width,
+    int32_t num_query_tokens,
+    const std::vector<int32_t>& selected,
+    const torch::TensorOptions& idx_options) {
+  if (graph && Platform::is_musa() &&
+      idx_options.device().type() == torch::kPrivateUse1) {
+    constexpr size_t kMaxDraftArangeCacheEntries = 64;
+    const auto idx_dev = idx_options.device();
+    const DraftArangeKey key{
+        static_cast<int32_t>(idx_dev.type()),
+        static_cast<int32_t>(idx_dev.has_index() ? idx_dev.index()
+                                                 : device_.index()),
+        num_sequences,
+        prefix_width,
+        static_cast<int32_t>(c10::typeMetaToScalarType(idx_options.dtype()))};
+    auto it = draft_arange_cache_.find(key);
+    if (it == draft_arange_cache_.end()) {
+      if (draft_arange_cache_.size() >= kMaxDraftArangeCacheEntries) {
+        draft_arange_cache_.clear();
+      }
+      auto sel_t = torch::arange(
+          prefix_width - 1, num_query_tokens, prefix_width, idx_options);
+      auto smp_t = torch::arange(num_sequences, idx_options);
+      it = draft_arange_cache_.emplace(key, std::make_pair(sel_t, smp_t)).first;
+    }
+    sampling.selected_token_idxes = it->second.first;
+    if (!sampling.sample_idxes.defined()) {
+      sampling.sample_idxes = it->second.second;
+    }
+    return;
+  }
   sampling.selected_token_idxes =
       graph ? torch::arange(
                   prefix_width - 1, num_query_tokens, prefix_width, idx_options)
@@ -2552,9 +2613,6 @@ void MTPWorkerImpl::prepare_draft_extend_inputs(
   if (!sampling.sample_idxes.defined()) {
     sampling.sample_idxes = torch::arange(num_sequences, idx_options);
   }
-  extend_input.runtime_.device_tensors_ready = true;
-  extend_input.runtime_.metadata_ready_event =
-      prepare_stream_->record_event_or_sync();
 }
 
 void MTPWorkerImpl::prepare_draft_inputs(const ForwardInput& input,
