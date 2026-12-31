@@ -390,6 +390,11 @@ void musa_update_decode_graph_metadata(
 void musa_gather_rows_by_ptr(const torch::Tensor& row_ptrs,
                              torch::Tensor& out,
                              int64_t row_bytes);
+torch::Tensor try_concat_row_slices(const std::vector<torch::Tensor>& slices);
+bool try_clone_target_embeddings(const torch::Tensor& accepted_embeddings,
+                                 const std::vector<int32_t>& accepted_lens,
+                                 bool retain_replay_span,
+                                 std::vector<torch::Tensor>& per_slot_out);
 torch::Tensor qwen4_qsa_map_slots(
     const torch::Tensor& chosen,
     const torch::Tensor& block_table,
