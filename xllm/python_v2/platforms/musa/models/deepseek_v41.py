@@ -160,6 +160,15 @@ class _MegaMhcRuntime:
         self._packed_cache[key] = (fn_fp32, packed)
         return packed
 
+    def invalidate_packed(self, fn_fp32: torch.Tensor) -> bool:
+        dev_idx = 0 if fn_fp32.device.index is None else int(fn_fp32.device.index)
+        key = (dev_idx, int(fn_fp32.data_ptr()))
+        cached = self._packed_cache.get(key)
+        if cached is not None and cached[0] is fn_fp32:
+            del self._packed_cache[key]
+            return True
+        return False
+
     def _get_scratch(
         self, device: torch.device, raw_stream: int, rows: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -281,6 +290,23 @@ class _MegaMhcRuntime:
 
 
 _MEGAMHC_CACHE: dict[str, _MegaMhcRuntime | None] = {}
+
+
+def _invalidate_megamhc_packed(
+    fn_fp32: torch.Tensor, runtime: _MegaMhcRuntime | None = None
+) -> int:
+    evicted = 0
+    seen: set[int] = set()
+    if runtime is not None:
+        seen.add(id(runtime))
+        if runtime.invalidate_packed(fn_fp32):
+            evicted += 1
+    for rt in _MEGAMHC_CACHE.values():
+        if rt is not None and id(rt) not in seen:
+            seen.add(id(rt))
+            if rt.invalidate_packed(fn_fp32):
+                evicted += 1
+    return evicted
 
 
 def _resolve_megamhc_runtime(library_path: str) -> _MegaMhcRuntime | None:
@@ -2040,7 +2066,10 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 if tensor is None:
                     missing.append(name)
                     continue
-                getattr(layer, f"hc_{part}_{term}").data.copy_(tensor.to(torch.float32))
+                target = getattr(layer, f"hc_{part}_{term}")
+                target.data.copy_(tensor.to(torch.float32))
+                if term == "fn":
+                    _invalidate_megamhc_packed(target, getattr(layer, "_megamhc", None))
                 loaded += 1
             if layer._bf16_prefill or layer._wmma_max_rows > 0:
                 fn = getattr(layer, f"hc_{part}_fn").detach().bfloat16()
