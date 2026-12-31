@@ -197,7 +197,7 @@ set(_TORCH_MUSA_KERNEL_SRCS
   register/normalization.cpp
   register/collectives.cpp
   register/gemm.cpp
-  register/runtime.cpp
+  register/graph_metadata.cpp
   musa_moe_gemm.cpp
   musa_fused_moe_aot.cpp
   moe_align.cu
@@ -234,7 +234,8 @@ set(_TORCH_MUSA_KERNEL_SRCS
   deepseek_v41/wmma_gemm.cu
   llm_decode_metadata_update.cu
   mtp_prepare_next_draft.cu
-  musa_graph_metadata_ops.cu
+  decode_graph_metadata_update.cu
+  row_copy.cu
   random_sample.cu
   rejection_sample.cu
   logits_processor.cu

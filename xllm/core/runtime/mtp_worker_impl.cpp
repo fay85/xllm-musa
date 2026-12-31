@@ -2087,7 +2087,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   validate_input.skip_sampling_for_logits_only = true;
   validate_input.runtime_.metadata_ready_event.reset();
   validate_input.runtime_.device_tensors_ready = false;
-  validate_input.input_params.meta.selected_token_idxes_is_identity = false;
+  validate_input.input_params.meta.has_identity_token_selection = false;
   auto& input_params = validate_input.input_params;
   input_params.embedding.input_embedding = torch::Tensor();
   const auto token_options = validate_input.token_ids.options();
@@ -2132,7 +2132,7 @@ void MTPWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
     }
     sampling.selected_token_idxes = mtp_validate_greedy_indices_;
     sampling.sample_idxes = mtp_validate_greedy_indices_;
-    input_params.meta.selected_token_idxes_is_identity = true;
+    input_params.meta.has_identity_token_selection = true;
 #endif
   } else {
     prepare_verify_sampling(validate_input);

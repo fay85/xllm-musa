@@ -1366,7 +1366,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
                 and meta.is_graph
                 and not meta.is_prefill
                 and meta.max_query_len > 1
-                and meta.precompute_verify_greedy
+                and meta.should_precompute_verify_greedy_tokens
             ):
                 greedy_tokens = self.tp_greedy_tokens(hidden)
                 return V2ModelOutput(
@@ -1393,7 +1393,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
 
     def _should_precompute_verify_greedy(self, inputs: ModelInput, *, rows: int | None = None) -> bool:
         return self._supports_precompute_verify_greedy(inputs, rows=rows) and bool(
-            cast(AttentionMetadataView, inputs.metadata).precompute_verify_greedy
+            cast(AttentionMetadataView, inputs.metadata).should_precompute_verify_greedy_tokens
         )
 
     def graph_warmup_variants(self, inputs: ModelInput, *, rows: int | None = None) -> tuple[int, ...]:
@@ -1410,7 +1410,7 @@ class Qwen3_5ForCausalLM(PyModelBase):
         del tokens
         pa_ctx = contexts.get(PagedAttentionMetadata)
         if isinstance(pa_ctx, PagedAttentionMetadata):
-            pa_ctx.precompute_verify_greedy = bool(variant)
+            pa_ctx.should_precompute_verify_greedy_tokens = bool(variant)
 
     def select_hidden_rows(self, hidden: torch.Tensor, selected_idxes: torch.Tensor) -> torch.Tensor:
         pop_selection = getattr(self.model, "pop_last_pcp_selection", None)

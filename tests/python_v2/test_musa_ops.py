@@ -4887,30 +4887,33 @@ def test_p0_rms_norm_gated_broadcast_gate(dtype: torch.dtype) -> None:
 
 @pytest.mark.skipif(not _has_musa(), reason="MUSA required")
 def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
+    from functools import partial
     from types import SimpleNamespace as NS
 
     from xllm.python_v2.model_executor.input_batch import InputBatch
     from xllm.python_v2.model_executor.model_input import ModelInput
     from xllm.python_v2.model_executor.model_output import ModelOutput as Out
     from xllm.python_v2.model_executor.runner import RunnerConfig
-    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView as V
-    from xllm.python_v2.platforms.musa.execution_metadatas import mtp_draft_metadata as md
-    from xllm.python_v2.platforms.musa.execution_metadatas import paged_attention_metadata as pm
+    from xllm.python_v2.platforms.musa.attention_metadata_view import AttentionMetadataView as View
+    from xllm.python_v2.platforms.musa.execution_metadatas import (
+        mtp_draft_metadata as md,
+    )
+    from xllm.python_v2.platforms.musa.execution_metadatas import (
+        paged_attention_metadata as pm,
+    )
     from xllm.python_v2.platforms.musa.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM
     from xllm.python_v2.platforms.musa.ops.attention import fa3_kernels as fa3
     from xllm.python_v2.platforms.musa.ops.cache import LayerCache
     from xllm.python_v2.platforms.musa.runners.musa_graph import MusaGraphRunner
 
     d, op = torch.device("musa:0"), torch.ops.xllm_ops.musa_update_decode_graph_metadata
-    z = lambda s, dt=torch.int32, dv=d: torch.zeros(s, dtype=dt, device=dv)  # noqa: E731
-    o = lambda s, dt=torch.int32: torch.ones(s, dtype=dt, device=d)  # noqa: E731
-    f = lambda s, v, dt=torch.int32: torch.full(s, v, dtype=dt, device=d)  # noqa: E731
-    e = lambda s, dt=torch.int32: torch.empty(s, dtype=dt, device=d)  # noqa: E731
-    t = lambda xs, dt=torch.int32: torch.tensor(xs, dtype=dt, device=d)  # noqa: E731
-    ar = lambda *a, dt=torch.int32: torch.arange(*a, dtype=dt, device=d)  # noqa: E731
-    fg = NS(replay=lambda: None, reset=lambda: None)
+    zeros, ones, full, empty, tensor, arange = (
+        partial(fn, dtype=torch.int32, device=d)
+        for fn in (torch.zeros, torch.ones, torch.full, torch.empty, torch.tensor, torch.arange)
+    )
+    fake_graph = NS(replay=lambda: None, reset=lambda: None)
 
-    def mk_pa(w: int, hd: int, kc: torch.Tensor) -> pm.PagedAttentionMetadataBuilder:
+    def make_pa(w: int, hd: int, kc: torch.Tensor) -> pm.PagedAttentionMetadataBuilder:
         cfg = dict(n_layers=1, layer_types=("full_attention",), n_kv_heads=1, n_heads=2, head_dim=hd, tp_size=1)
         pa = pm.PagedAttentionMetadataBuilder.from_config(cfg | dict(query_width=w, max_position_embeddings=64))
         assert pa is not None
@@ -4920,45 +4923,49 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
 
     # 2. Multi-CTA fused decode metadata update (2D mRoPE + MTP + GDN + tail clear)
     cap, act, w, ct, at = 8, 3, 4, 32, 12
-    si, sp, sb = ar(10, 10 + at), ar(3 * at, dt=torch.int64).view(3, at), (ar(act * 4) + 1).view(act, 4)
-    ss, sk, di_, dp = ar(100, 100 + at), t([12, 24, 36]), f((ct,), 99), f((3, ct), 99, torch.int64)
-    db, ds, dk, sl, dl = f((cap, 8), 7), f((ct,), 55), f((cap,), 77), t([3, 7, 11]), f((cap,), 99, torch.int64)
-    gr, gw, ga, ow, oi = t([0, 2, 5]), t([1, 2, 0]), t([0, 3, 9]), e(cap), e(cap, torch.bool)
-    ocr, oc6, oa6, oc3, ocw = e(cap), e(cap, torch.int64), e(cap, torch.int64), e(cap), e((cap, w))
-    a_ = [si, sp, sb, ss, sk, di_, dp, db, ds, dk, w, True]
-    a_ += [sl, dl, gr, gw, ga, w, e(cap), ow, oi, ocr, oc6, oa6, oc3, ocw]
-    op(*a_)
+    src_ids, src_pos = arange(10, 10 + at), arange(3 * at, dtype=torch.int64).view(3, at)
+    src_bt, src_slots, src_kv = (arange(act * 4) + 1).view(act, 4), arange(100, 100 + at), tensor([12, 24, 36])
+    dst_ids, dst_pos = full((ct,), 99), full((3, ct), 99, dtype=torch.int64)
+    dst_bt, dst_slots, dst_kv = full((cap, 8), 7), full((ct,), 55), full((cap,), 77)
+    src_sel, dst_sel = tensor([3, 7, 11]), full((cap,), 99, dtype=torch.int64)
+    src_gdn_read, src_gdn_write, src_gdn_acc = tensor([0, 2, 5]), tensor([1, 2, 0]), tensor([0, 3, 9])
+    dst_gdn_write, dst_gdn_has_init, dst_gdn_ckpt_read = empty(cap), empty(cap, dtype=torch.bool), empty(cap)
+    dst_gdn_conv_i64, dst_gdn_conv_acc_i64 = empty(cap, dtype=torch.int64), empty(cap, dtype=torch.int64)
+    dst_gdn_conv_i32, dst_gdn_ckpt_write = empty(cap), empty((cap, w))
+    base_args = [src_ids, src_pos, src_bt, src_slots, src_kv, dst_ids, dst_pos, dst_bt, dst_slots, dst_kv, w, True]
+    gdn_args = [src_sel, dst_sel, src_gdn_read, src_gdn_write, src_gdn_acc, w, empty(cap), dst_gdn_write]
+    gdn_args += [dst_gdn_has_init, dst_gdn_ckpt_read, dst_gdn_conv_i64, dst_gdn_conv_acc_i64]
+    op(*base_args, *gdn_args, dst_gdn_conv_i32, dst_gdn_ckpt_write)
     torch.musa.synchronize()
-    assert torch.equal(di_[:at], si) and torch.all(di_[at:] == 0)
-    assert torch.equal(dp[:, :at], sp) and torch.all(dp[:, at:] == 0)
-    assert torch.equal(db[:act, :4], sb) and torch.all(db[act:] == 0)
-    assert torch.equal(ds[:at], ss) and torch.all(ds[at:] == -1)
-    assert torch.equal(dk[:act], sk) and torch.all(dk[act:] == w)
-    assert dl[:act].tolist() == [3, 7, 11] and torch.all(dl[act:] == -1)
-    assert oi[:act].tolist() == [False, True, True] and ocr[:act].tolist() == [0, 2 * w + 2, -1]
-    assert oc3[:act].tolist() == [1, 2, -1] and oa6[:act].tolist() == [1, 3, 4]
-    assert ow[:act].tolist() == [1, 2, 0] and oc6[:act].tolist() == [1, 2, -1] and ocw[0].tolist() == [4, 5, 6, 7]
-    op(z(0), z((3, 0), torch.int64), z((0, 3)), z(0), z(0), di_, dp, db, ds, dk, w, False)
+    assert torch.equal(dst_ids[:at], src_ids) and torch.all(dst_ids[at:] == 0)
+    assert torch.equal(dst_pos[:, :at], src_pos) and torch.all(dst_pos[:, at:] == 0)
+    assert torch.equal(dst_bt[:act, :4], src_bt) and torch.all(dst_bt[act:] == 0)
+    assert torch.equal(dst_slots[:at], src_slots) and torch.all(dst_slots[at:] == -1)
+    assert torch.equal(dst_kv[:act], src_kv) and torch.all(dst_kv[act:] == w)
+    assert dst_sel[:act].tolist() == [3, 7, 11] and torch.all(dst_sel[act:] == -1)
+    assert dst_gdn_has_init[:act].tolist() == [False, True, True]
+    assert dst_gdn_ckpt_read[:act].tolist() == [0, 2 * w + 2, -1] and dst_gdn_ckpt_write[0].tolist() == [4, 5, 6, 7]
+    assert dst_gdn_conv_i32[:act].tolist() == [1, 2, -1] and dst_gdn_conv_acc_i64[:act].tolist() == [1, 3, 4]
+    assert dst_gdn_write[:act].tolist() == [1, 2, 0] and dst_gdn_conv_i64[:act].tolist() == [1, 2, -1]
+    op(zeros(0), zeros((3, 0), dtype=torch.int64), zeros((0, 3)), zeros(0), zeros(0), *base_args[5:11], False)
 
     # 3. Host validation before launch
-    base = [z(4), z(4), z((1, 4)), z(4), o(1), z(8), z(8), z((2, 4)), z(8), o(2), 4, True]
-    gdn = [None, None, z(1), z(1), z(1), 4, None, z(2), z(2, torch.bool), z(2)]
-    gdn += [z(2, torch.int64), z(2, torch.int64), None, None]
-    cases = [("bt_rows", 7, z((1, 4))), ("contiguous", 0, z((4, 2))[:, 0]), ("MUSA", 0, z(4, dv="cpu"))]
-    cases += [
-        ("gdn_cap", 20, z(1, torch.bool)),
-        ("dst_gdn_ckpt_write", 25, z((2, 3))),
-        ("dst_gdn_ckpt_write", 25, z(7)),
-    ]
-    cases += [("narrowing", 0, z(4, torch.int64)), ("overlapping", 0, base[5][:4])]
+    z4, z8, z2 = zeros(4), zeros(8), zeros(2)
+    vb = [z4, z4, zeros((1, 4)), z4, ones(1), z8, z8, zeros((2, 4)), z8, ones(2), 4, True]
+    vg = [None, None, ones(1), ones(1), ones(1), 4, None, z2, zeros(2, dtype=torch.bool), z2]
+    vg += [zeros(2, dtype=torch.int64), zeros(2, dtype=torch.int64), None, None]
+    cases = [("bt_rows", 7, zeros((1, 4))), ("contiguous", 0, zeros((4, 2))[:, 0]), ("MUSA", 0, zeros(4, device="cpu"))]
+    cases += [("gdn_cap", 20, zeros(1, dtype=torch.bool)), ("dst_gdn_ckpt_write", 25, zeros((2, 3)))]
+    cases += [("dst_gdn_ckpt_write", 25, zeros(7)), ("narrowing", 0, zeros(4, dtype=torch.int64))]
+    cases.append(("overlapping", 0, z8[:4]))
     for msg, k, v in cases:
-        a = base + (gdn if k >= 12 else [])
-        a[k] = v
+        args = vb + (vg if k >= 12 else [])
+        args[k] = v
         with pytest.raises(RuntimeError, match=msg):
-            op(*a)
+            op(*args)
 
     # 4. In-place FA3 scheduler updater in MUSA Graph
-    kv, fkw = f((16,), 128), dict(batch_size=16, max_seqlen_q=1, max_seqlen_k=4096, num_heads_q=12, num_heads_kv=2)
+    kv, fkw = full((16,), 128), dict(batch_size=16, max_seqlen_q=1, max_seqlen_k=4096, num_heads_q=12, num_heads_kv=2)
     fkw |= dict(headdim=256, headdim_v=256, qkv_dtype=torch.bfloat16, page_size=64, causal=True, num_splits=0)
     out_s = torch.empty_like(fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
     st, gg, upd = torch.musa.Stream(device=d), torch.musa.MUSAGraph(), fa3.make_fa3_scheduler_updater(**fkw)
@@ -4966,37 +4973,30 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
     with torch.musa.stream(st), torch.musa.graph(gg, stream=st, capture_error_mode="relaxed"):
         upd(kv, out_s, None, None)
     with torch.musa.stream(st):
-        kv.copy_(ar(64, 64 + 16 * 128, 128))
+        kv.copy_(arange(64, 64 + 16 * 128, 128))
         gg.replay()
     st.synchronize()
     assert torch.equal(out_s, fa3.get_fa3_scheduler_metadata(kv_seq_lens=kv, **fkw))
     with pytest.raises(ValueError, match="contiguous"):
-        upd(z((16, 2))[:, 0], out_s, None, None)
+        upd(zeros((16, 2))[:, 0], out_s, None, None)
 
     # 5. MTP draft critical-length & sampling checks (builder + MusaGraphRunner)
-    kc = z((8, 16, 1, 16), torch.bfloat16)
-    pa, mtp = mk_pa(1, 16, kc), md.MtpDraftMetadataBuilder(num_steps=2, max_model_len=64)
+    kc = zeros((8, 16, 1, 16), dtype=torch.bfloat16)
+    pa, mtp = make_pa(1, 16, kc), md.MtpDraftMetadataBuilder(num_steps=2, max_model_len=64)
     mtp.bind_kv_caches([LayerCache(key=kc, value=kc.clone())])
     dm = torch.nn.Module()
     dm.can_execute_graph = lambda _: True  # type: ignore[attr-defined]
     dm.forward = lambda ids, *_a: Out(hidden_states=ids.to(torch.bfloat16).unsqueeze(-1))  # type: ignore[method-assign]
     rc = RunnerConfig(device=d, enable_graph=True, max_seqs_per_batch=3, graph_capture_sizes=(3,), query_width=1)
-    r = MusaGraphRunner(dm, [pa, mtp], rc, capture=lambda fn: (fg, fn()))
+    r = MusaGraphRunner(dm, [pa, mtp], rc, capture=lambda fn: (fake_graph, fn()))
 
     def di(cols: int, lens: tuple[int, ...], gok: bool = True, cf: bool = False) -> ModelInput:
-        ids = z(3)
-        sp_ = NS(
-            parameters=NS(selected_token_idxes=t([2])),
-            num_draft_steps=2,
-            is_unconstrained_greedy=gok,
-            return_confidence=cf,
-        )
-        b = InputBatch(
-            ids, ids, 3, 3, (1, 1, 1), tuple(x - 1 for x in lens), (0, 1, 2, 3), (False,) * 3, 3, sampling=sp_
-        )
-        return ModelInput(ids, ids, b, metadata=V(ids, z((3, cols)), t(lens), kv_seq_lens_host_values=lens))
+        ids, pm_ = zeros(3), NS(selected_token_idxes=tensor([2]))
+        sp = NS(parameters=pm_, num_draft_steps=2, is_unconstrained_greedy=gok, return_confidence=cf)
+        b = InputBatch(ids, ids, 3, 3, (1,) * 3, tuple(x - 1 for x in lens), (0, 1, 2, 3), (False,) * 3, 3, sampling=sp)
+        return ModelInput(ids, ids, b, metadata=View(ids, zeros((3, cols)), tensor(lens), kv_seq_lens_host_values=lens))
 
-    pers = md.MtpDraftMetadata(selected_rows=f((1,), -1, torch.int64), num_steps=2, max_seq_len=64)
+    pers = md.MtpDraftMetadata(selected_rows=full((1,), -1, dtype=torch.int64), num_steps=2, max_seq_len=64)
     bad = [("cover every draft step", di(1, (16, 1, 1))), ("cover every draft step", di(8, (64, 1, 1)))]
     bad += [("unconstrained greedy", di(4, (16, 1, 1), False)), ("unconstrained greedy", di(4, (16, 1, 1), cf=True))]
     for msg, inp in bad:
@@ -5020,24 +5020,17 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
     m.can_execute_graph = lambda _: True  # type: ignore[method-assign]
 
     def mi(pre: bool, n: int = 2, ver: bool = True, w: int = 4) -> ModelInput:
-        tok, ids = n * w, z(n * w)
+        tok, ids = n * w, zeros(n * w)
         b = InputBatch(ids, ids, n, tok, (w,) * n, (w,) * n, tuple(range(0, tok + 1, w)), (False,) * n, tok)
-        v = V(
-            ids,
-            z((n, 2)),
-            f((n,), 8),
-            kv_seq_lens_host_values=(8,) * n,
-            is_spec_verify=ver,
-            precompute_verify_greedy=pre,
-        )
-        return ModelInput(ids, ids, b, metadata=v)
+        kw = dict(kv_seq_lens_host_values=(8,) * n, is_spec_verify=ver, should_precompute_verify_greedy_tokens=pre)
+        return ModelInput(ids, ids, b, metadata=View(ids, zeros((n, 2)), full((n,), 8), **kw))
 
     assert m.graph_warmup_variants(mi(False)) == (0, 1) and m.graph_warmup_variants(mi(False, 128)) == (0,)
     assert m.graph_warmup_variants(mi(False, ver=False)) == (0,)
-    kc2 = z((4, 16, 1, 8), torch.bfloat16)
-    rc2 = RunnerConfig(device=d, enable_graph=True, max_seqs_per_batch=2, graph_capture_sizes=(8,), query_width=4)
+    kc2 = zeros((4, 16, 1, 8), dtype=torch.bfloat16)
+    rc2 = RunnerConfig(d, enable_graph=True, max_seqs_per_batch=2, graph_capture_sizes=(8,), query_width=4)
     for first in (False, True):
-        r2 = MusaGraphRunner(m, [mk_pa(4, 8, kc2)], rc2, capture=lambda fn: (fg, fn()))
+        r2 = MusaGraphRunner(m, [make_pa(4, 8, kc2)], rc2, capture=lambda fn: (fake_graph, fn()))
         calls.clear()
         r2.warmup(mi(first))
         assert len(calls) == 1 and r2.can_execute(mi(False)) and r2.can_execute(mi(True))
@@ -5045,12 +5038,9 @@ def test_musa_decode_metadata_and_verify_graph_contracts() -> None:
         assert isinstance(o0, tuple) and torch.equal(o0[0], hid) and torch.equal(o0[1], aux)
         assert isinstance(o1, Out) and torch.equal(o1.aux_hidden_states, aux)
         assert torch.equal(o1.precomputed_greedy_tokens, orig(hid))
-    rc3 = RunnerConfig(
-        device=d, enable_graph=True, max_seqs_per_batch=128, graph_capture_sizes=(240, 264), query_width=3
-    )
-    r3, _ = MusaGraphRunner(m, [mk_pa(3, 8, kc2)], rc3, capture=lambda fn: (fg, fn())), calls.clear()
+    rc3 = RunnerConfig(d, enable_graph=True, max_seqs_per_batch=128, graph_capture_sizes=(240, 264), query_width=3)
+    r3, _ = MusaGraphRunner(m, [make_pa(3, 8, kc2)], rc3, capture=lambda fn: (fake_graph, fn())), calls.clear()
     r3.warmup(mi(False, 88, w=3))
     assert not calls and r3.can_execute(mi(False, 85, w=3)) and r3.can_execute(mi(True, 85, w=3))
-    assert isinstance(r3.execute(mi(True, 85, w=3)), tuple) and m.graph_warmup_variants(
-        mi(False, 80, w=3), rows=240
-    ) == (0, 1)
+    assert isinstance(r3.execute(mi(True, 85, w=3)), tuple)
+    assert m.graph_warmup_variants(mi(False, 80, w=3), rows=240) == (0, 1)

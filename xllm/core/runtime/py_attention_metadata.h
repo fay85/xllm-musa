@@ -141,7 +141,7 @@ class PyAttentionMetadataView final {
   int64_t block_query_width() const;
   bool uses_windowed_kv_cache() const;
   bool is_graph_warmup() const;
-  bool precompute_verify_greedy() const;
+  bool should_precompute_verify_greedy_tokens() const;
   bool is_dummy() const;
   // Rows per logical sequence of a NON-expanded spec-verify batch (1 = plain
   // decode / expanded verify). Exported so the graph runner can key and admit
@@ -190,7 +190,7 @@ class PyAttentionMetadataView final {
   bool dsv41_cache_only_prefill_ = false;
   bool dsv41_fused_linear_draft_ = false;
   bool is_graph_warmup_ = false;
-  bool precompute_verify_greedy_ = false;
+  bool should_precompute_verify_greedy_tokens_ = false;
   std::vector<std::string> spec_verify_request_ids_;
 };
 

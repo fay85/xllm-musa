@@ -360,7 +360,7 @@ void qwen4_update_paged_decode_metadata(const torch::Tensor& src_block_table,
 void qwen4_update_mtp_draft_step_lengths(const torch::Tensor& kv_seq_lens,
                                          const torch::Tensor& selected_rows,
                                          torch::Tensor& dst_step_lengths);
-void musa_update_decode_graph_metadata(
+void update_decode_graph_metadata(
     const torch::Tensor& src_input_ids,
     const torch::Tensor& src_positions,
     const torch::Tensor& src_block_table,
@@ -387,9 +387,9 @@ void musa_update_decode_graph_metadata(
     const std::optional<torch::Tensor>& dst_gdn_conv_acc_i64,
     const std::optional<torch::Tensor>& dst_gdn_conv_i32,
     const std::optional<torch::Tensor>& dst_gdn_ckpt_write);
-void musa_gather_rows_by_ptr(const torch::Tensor& row_ptrs,
-                             torch::Tensor& out,
-                             int64_t row_bytes);
+void gather_rows_by_ptr(const torch::Tensor& row_ptrs,
+                        torch::Tensor& out,
+                        int64_t row_bytes);
 torch::Tensor try_concat_row_slices(const std::vector<torch::Tensor>& slices);
 bool try_clone_target_embeddings(const torch::Tensor& accepted_embeddings,
                                  const std::vector<int32_t>& accepted_lens,

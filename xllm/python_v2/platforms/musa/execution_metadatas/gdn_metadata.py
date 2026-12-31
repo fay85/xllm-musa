@@ -28,18 +28,18 @@ from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
 @dataclass(frozen=True, slots=True)
 class FusedGdnUpdate:
-    src_read: torch.Tensor
-    src_write: torch.Tensor
-    src_accepted: torch.Tensor
+    src_read_state_indices: torch.Tensor
+    src_write_state_indices: torch.Tensor
+    src_num_accepted_tokens: torch.Tensor
     query_width: int
-    dst_read: torch.Tensor | None
-    dst_write: torch.Tensor
-    dst_has_init: torch.Tensor
-    dst_ckpt_read: torch.Tensor
-    dst_conv_i64: torch.Tensor
-    dst_conv_acc_i64: torch.Tensor
-    dst_conv_i32: torch.Tensor | None
-    dst_ckpt_write: torch.Tensor | None
+    dst_read_state_indices: torch.Tensor | None
+    dst_write_state_indices: torch.Tensor
+    dst_has_initial_state: torch.Tensor
+    dst_checkpoint_read_indices: torch.Tensor
+    dst_conv_state_indices: torch.Tensor
+    dst_conv_num_accepted_tokens: torch.Tensor
+    dst_conv_state_indices_i32: torch.Tensor | None
+    dst_checkpoint_write_indices: torch.Tensor | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,18 +471,18 @@ class GdnMetadataBuilder:
         if (shared_rw or persistent_metadata.allow_inplace_verify) and not verify_slots_are_conflict_free(metadata):
             return None
         return FusedGdnUpdate(
-            src_read=gdn_read,
-            src_write=gdn_write,
-            src_accepted=gdn_acc,
+            src_read_state_indices=gdn_read,
+            src_write_state_indices=gdn_write,
+            src_num_accepted_tokens=gdn_acc,
             query_width=persistent_metadata.query_width,
-            dst_read=None if shared_rw else persistent_metadata.read_state_indices,
-            dst_write=persistent_metadata.write_state_indices,
-            dst_has_init=persistent_metadata.has_initial_state,
-            dst_ckpt_read=persistent_metadata.checkpoint_read_indices,
-            dst_conv_i64=persistent_metadata.conv_state_indices,
-            dst_conv_acc_i64=persistent_metadata.conv_num_accepted_tokens,
-            dst_conv_i32=persistent_metadata.conv_state_indices_i32,
-            dst_ckpt_write=persistent_metadata.checkpoint_write_indices,
+            dst_read_state_indices=None if shared_rw else persistent_metadata.read_state_indices,
+            dst_write_state_indices=persistent_metadata.write_state_indices,
+            dst_has_initial_state=persistent_metadata.has_initial_state,
+            dst_checkpoint_read_indices=persistent_metadata.checkpoint_read_indices,
+            dst_conv_state_indices=persistent_metadata.conv_state_indices,
+            dst_conv_num_accepted_tokens=persistent_metadata.conv_num_accepted_tokens,
+            dst_conv_state_indices_i32=persistent_metadata.conv_state_indices_i32,
+            dst_checkpoint_write_indices=persistent_metadata.checkpoint_write_indices,
         )
 
     def update_persistent(self, persistent_metadata: object, input_batch: InputBatch, metadata: object | None) -> None:

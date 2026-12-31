@@ -200,7 +200,7 @@ void SpeculativeWorkerImpl::prepare_verify_sampling(ForwardInput& input) {
   sampling.selected_token_idxes = torch::arange(
       total, torch::dtype(/*dtype=*/torch::kLong).device(device_));
   sampling.sample_idxes = sampling.selected_token_idxes;
-  input.input_params.meta.selected_token_idxes_is_identity = true;
+  input.input_params.meta.has_identity_token_selection = true;
   if (!input.json_object_states.empty()) {
     sampling.filter_mask = torch::Tensor();
     sampling.filter_bitmask = torch::Tensor();
@@ -228,7 +228,7 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
   build_decode_input(validate_input, rows);
   auto& params = validate_input.input_params;
   params.meta.num_speculative_tokens = options_.num_speculative_tokens();
-  params.meta.selected_token_idxes_is_identity = false;
+  params.meta.has_identity_token_selection = false;
   validate_input.runtime_.metadata_ready_event.reset();
   params.attention.rebuild_device_buffer(device_);
   prepare_verify_sampling(validate_input);

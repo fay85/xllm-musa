@@ -5130,7 +5130,7 @@ TEST(MusaOpsApiTest, Dsv41Rows129To144Cap256Boundary) {
 
 TEST(MusaOpsApiTest, GatherRowsByPtr) {
   auto d = torch::Device(torch::kPrivateUse1, 0);
-  auto fn = musa::musa_gather_rows_by_ptr;
+  auto fn = musa::gather_rows_by_ptr;
   for (auto [dt, c, rb] : {std::tuple{torch::kBFloat16, 64, 128},
                            {torch::kInt32, 3, 12},
                            {torch::kUInt8, 7, 7}}) {
@@ -5147,6 +5147,21 @@ TEST(MusaOpsApiTest, GatherRowsByPtr) {
   auto r = torch::arange(24, torch::kBFloat16).to(d).view({3, 8});
   auto m = std::vector{r.slice(0, 0, 1).expand({2, -1}), r.slice(0, 1)};
   EXPECT_TRUE(torch::equal(concat_row_slices(m), torch::cat(m)));
+  auto ref = torch::arange(96, torch::kBFloat16).to(d).view({3, 4, 8});
+  std::vector<int32_t> lens{1, 3, 2};
+  for (bool span : {true, false}) {
+    auto src = ref.clone();
+    std::vector<torch::Tensor> sl;
+    ASSERT_TRUE(musa::try_clone_target_embeddings(src, lens, span, sl));
+    src.zero_();
+    ASSERT_EQ(sl.size(), 3u);
+    for (int i = 0; i < 3; ++i) {
+      auto e = span ? ref[i].narrow(0, 0, lens[i]) : ref[i][lens[i] - 1];
+      auto sp = sl[i].storage().data();
+      EXPECT_TRUE(sp != sl[(i + 1) % 3].storage().data() &&
+                  torch::equal(sl[i].cpu(), e.cpu()));
+    }
+  }
 }
 }  // namespace
 }  // namespace xllm::kernel

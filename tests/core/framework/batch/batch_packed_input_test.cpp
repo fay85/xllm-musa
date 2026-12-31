@@ -598,50 +598,45 @@ TEST(BatchPackedInputTest, TypedBlockTablesEnforcesSSOTAndOwnershipInvariants) {
 
 #if defined(USE_MUSA)
 TEST(MusaPinnedStagingTest, SameThreadCrossDeviceWrapAround) {
+  namespace mps = musa_pinned_staging;
   static std::once_flag f;
   std::call_once(f, [] {
     c10::register_privateuse1_backend("musa");
     at::detail::getMUSAHooks();
     at::globalContext().lazyInitDevice(c10::DeviceType::PrivateUse1);
   });
-  const auto* impl =
-      c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1);
+  auto* impl = c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1);
   ASSERT_NE(impl, nullptr);
-  const c10::Device d0(c10::DeviceType::PrivateUse1, 0),
-      d1(c10::DeviceType::PrivateUse1, 1);
+  const c10::Device d0(c10::DeviceType::PrivateUse1, 0), d1(d0.type(), 1);
   auto o0 = torch::TensorOptions().device(d0).dtype(torch::kLong);
   torch::Tensor i64, h1, h2, pin, p1 = torch::empty({3}, o0.dtype(torch::kInt)),
                                   p2 = torch::empty({2}, o0);
-  ASSERT_TRUE(musa_pinned_staging::try_stage_int32_vector({3, 7}, o0, i64));
-  EXPECT_EQ(i64.device(), d0);
-  EXPECT_EQ(i64.to(torch::kCPU)[1].item<int64_t>(), 7);
-  ASSERT_TRUE(musa_pinned_staging::try_stage_packed_int32_pair(
-      {1, 2, 3}, {4, 5}, h1, h2, p1, p2));
-  EXPECT_EQ(p2.to(torch::kCPU)[1].item<int64_t>(), 5);
+  ASSERT_TRUE(mps::try_stage_int32_vector({3, 7}, o0, i64));
+  EXPECT_TRUE(i64.device() == d0 && i64.cpu()[1].item<int64_t>() == 7);
+  ASSERT_TRUE(
+      mps::try_stage_packed_int32_pair({1, 2, 3}, {4, 5}, h1, h2, p1, p2));
+  EXPECT_EQ(p2.cpu()[1].item<int64_t>(), 5);
   if (impl->deviceCount() >= 2) {
-    musa_pinned_staging::PinRing<8> ring;
+    mps::PinRing<8> ring;
     for (int i = 0; i < 16; ++i) {
       const auto& dev = i < 8 ? d0 : d1;
       auto op = torch::TensorOptions().device(dev).dtype(torch::kLong);
       torch::Tensor x64, x32;
-      ASSERT_TRUE(
-          musa_pinned_staging::try_stage_int64_vector({i, i + 100}, op, x64));
-      ASSERT_TRUE(musa_pinned_staging::try_stage_int32_vector(
-          {i, i + 200}, op.dtype(torch::kInt), x32));
-      EXPECT_EQ(x64.device(), dev);
-      EXPECT_EQ(x32.device(), dev);
-      EXPECT_EQ(x64.to(torch::kCPU)[1].item<int64_t>(), i + 100);
-      EXPECT_EQ(x32.to(torch::kCPU)[1].item<int32_t>(), i + 200);
       int idx = -1;
-      musa_pinned_staging::acquire_pin_slot(ring, dev, 64, 16, pin, idx);
-      ASSERT_GE(idx, 0);
-      EXPECT_FALSE(ring.slots[idx].dma_done.has_value());
-      musa_pinned_staging::mark_pin_slot_in_flight(ring, idx, dev);
+      ASSERT_TRUE(mps::try_stage_int64_vector({i, i + 100}, op, x64));
+      ASSERT_TRUE(mps::try_stage_int32_vector(
+          {i, i + 200}, op.dtype(torch::kInt), x32));
+      EXPECT_TRUE(x64.device() == dev && x32.device() == dev);
+      EXPECT_EQ(x64.cpu()[1].item<int64_t>(), i + 100);
+      EXPECT_EQ(x32.cpu()[1].item<int32_t>(), i + 200);
+      mps::acquire_pin_slot(ring, dev, 64, 16, pin, idx);
+      ASSERT_TRUE(idx >= 0 && !ring.slots[idx].dma_done.has_value());
+      mps::mark_pin_slot_in_flight(ring, idx, dev);
       EXPECT_EQ(ring.slots[idx].device_index, dev.index());
       impl->synchronizeStream(impl->getStream(dev));
     }
   }
-  musa_pinned_staging::clear_thread_local_pin_rings();
+  mps::clear_thread_local_pin_rings();
 }
 #endif
 }  // namespace xllm

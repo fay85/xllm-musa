@@ -597,7 +597,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
            !sp.repetition_penalties.defined() && !sp.filter_mask.defined() &&
            !sp.filter_bitmask.defined();
   };
-  const bool supports_precomputed_verify_greedy = Platform::is_musa();
+  const bool allow_verify_greedy_precompute = Platform::is_musa();
   const auto can_use_precomputed_verify_greedy =
       [&](const torch::Tensor& selected_idxes, int64_t num_rows) -> bool {
     const auto& sp = input.sampling_params;
@@ -605,7 +605,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         !is_unconstrained_greedy_sampling(sp) || !selected_idxes.defined() ||
         selected_idxes.dim() != 1 || selected_idxes.numel() <= 0 ||
         selected_idxes.numel() != num_rows ||
-        !input.input_params.meta.selected_token_idxes_is_identity ||
+        !input.input_params.meta.has_identity_token_selection ||
         !selected_idxes.is_same(input.sampling_params.selected_token_idxes)) {
       return false;
     }
@@ -621,8 +621,8 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
            input.json_object_states.empty() &&
            options_.synthetic_acceptance_rates().empty();
   };
-  input.input_params.meta.precompute_verify_greedy = false;
-  if (supports_precomputed_verify_greedy &&
+  input.input_params.meta.should_precompute_verify_greedy_tokens = false;
+  if (allow_verify_greedy_precompute &&
       input.sampling_params.selected_token_idxes.defined() &&
       input.token_ids.defined() && input.token_ids.dim() >= 1) {
     const int64_t num_rows = input.token_ids.size(0);
@@ -632,7 +632,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         context_.get_parallel_args(),
         num_rows,
         input.token_ids.device());
-    input.input_params.meta.precompute_verify_greedy =
+    input.input_params.meta.should_precompute_verify_greedy_tokens =
         can_use_precomputed_verify_greedy(pre_idxes, num_rows);
   }
   auto model_output = model_executor_->forward(
@@ -736,7 +736,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
         sample_idxes_compatible;
     bool used_precomputed_greedy = false;
     const bool precomputed_greedy_ready =
-        supports_precomputed_verify_greedy &&
+        allow_verify_greedy_precompute &&
         model_output.precomputed_greedy_tokens.defined() &&
         model_output.precomputed_greedy_tokens.dim() == 1 &&
         is_verify_or_decode_step && has_aux_hidden_states &&

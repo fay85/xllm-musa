@@ -37,17 +37,17 @@ from xllm.python_v2.utils.utils import derive_layer_types, merge_text_config
 
 
 @dataclass(frozen=True, slots=True)
-class FusedPagedUpdate:
-    src_bt: torch.Tensor
-    src_slots: torch.Tensor
-    src_kv: torch.Tensor
-    dst_bt: torch.Tensor
-    dst_slots: torch.Tensor
-    dst_kv: torch.Tensor
+class FusedPagedAttentionUpdate:
+    src_block_table: torch.Tensor
+    src_slot_mapping: torch.Tensor
+    src_kv_seq_lens: torch.Tensor
+    dst_block_table: torch.Tensor
+    dst_slot_mapping: torch.Tensor
+    dst_kv_seq_lens: torch.Tensor
     query_width: int
     clear_block_table_tail: bool
     requests: int
-    capacity_reqs: int
+    request_capacity: int
     lengths: tuple[int, ...]
 
 
@@ -83,7 +83,7 @@ class PagedAttentionMetadata:
     graph_scheduler_updater: Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None] | None = None
     draft_step_scheduler_updaters: tuple[Callable[[torch.Tensor, torch.Tensor, int | None, int | None], None], ...] = ()
     in_graph_draft_schedulers: bool = False
-    precompute_verify_greedy: bool = False
+    should_precompute_verify_greedy_tokens: bool = False
     decode_plans: dict[tuple[object, ...], tuple[torch.Tensor, int]] = field(default_factory=dict, init=False)
     _last_update_requests: int = field(default=-1, repr=False, compare=False)
 
@@ -454,7 +454,7 @@ class PagedAttentionMetadataBuilder:
         input_batch: InputBatch,
         metadata: object | None,
         device: torch.device,
-    ) -> FusedPagedUpdate | None:
+    ) -> FusedPagedAttentionUpdate | None:
         if not isinstance(persistent_metadata, PagedAttentionMetadata) or not isinstance(
             metadata, AttentionMetadataView
         ):
@@ -487,29 +487,29 @@ class PagedAttentionMetadataBuilder:
             return None
         lengths = self._resolve_and_validate_host_lengths(input_batch, metadata, widths, False, bt)
         requests = bt.shape[0]
-        capacity_reqs = persistent_metadata.kv_seq_lens.numel()
-        if requests > capacity_reqs or bt.shape[1] > self._max_blocks:
+        request_capacity = persistent_metadata.kv_seq_lens.numel()
+        if requests > request_capacity or bt.shape[1] > self._max_blocks:
             return None
         if slots.shape != (input_batch.num_tokens,) or kv.shape != (requests,):
             return None
         if persistent_metadata.block_table is None:
             return None
         prev_requests = persistent_metadata._last_update_requests
-        shrink = requests < capacity_reqs and (prev_requests == -1 or requests < prev_requests)
-        bt_rows = capacity_reqs if shrink else requests
+        shrink = requests < request_capacity and (prev_requests == -1 or requests < prev_requests)
+        bt_rows = request_capacity if shrink else requests
         if bt.shape[1] > persistent_metadata.block_table.shape[1] or persistent_metadata.block_table.shape[0] < bt_rows:
             return None
-        return FusedPagedUpdate(
-            src_bt=bt,
-            src_slots=slots,
-            src_kv=kv,
-            dst_bt=persistent_metadata.block_table,
-            dst_slots=persistent_metadata.slot_mapping,
-            dst_kv=persistent_metadata.kv_seq_lens,
+        return FusedPagedAttentionUpdate(
+            src_block_table=bt,
+            src_slot_mapping=slots,
+            src_kv_seq_lens=kv,
+            dst_block_table=persistent_metadata.block_table,
+            dst_slot_mapping=persistent_metadata.slot_mapping,
+            dst_kv_seq_lens=persistent_metadata.kv_seq_lens,
             query_width=width,
             clear_block_table_tail=shrink,
             requests=requests,
-            capacity_reqs=capacity_reqs,
+            request_capacity=request_capacity,
             lengths=lengths,
         )
 
@@ -517,9 +517,9 @@ class PagedAttentionMetadataBuilder:
         self,
         persistent_metadata: PagedAttentionMetadata,
         input_batch: InputBatch,
-        update: FusedPagedUpdate,
+        update: FusedPagedAttentionUpdate,
     ) -> None:
-        persistent_metadata.kv_lengths = update.lengths if update.requests == update.capacity_reqs else None
+        persistent_metadata.kv_lengths = update.lengths if update.requests == update.request_capacity else None
         persistent_metadata._last_update_requests = update.requests
         self._refresh_main_graph_scheduler(persistent_metadata, update.lengths)
         if persistent_metadata.draft_step_schedulers and not persistent_metadata.in_graph_draft_schedulers:
@@ -558,8 +558,8 @@ class PagedAttentionMetadataBuilder:
         if block_table.shape[1] > self._max_blocks:
             raise ValueError("Paged attention block table exceeds graph capacity")
         requests = block_table.shape[0]
-        capacity_reqs = persistent_metadata.kv_seq_lens.numel()
-        if requests > capacity_reqs:
+        request_capacity = persistent_metadata.kv_seq_lens.numel()
+        if requests > request_capacity:
             raise ValueError("Paged attention block table exceeds graph capacity")
         kv = None
         if not dummy:
@@ -571,7 +571,7 @@ class PagedAttentionMetadataBuilder:
             if kv.shape != (requests,):
                 raise ValueError("Paged attention requires one KV length per query")
         prev_requests = persistent_metadata._last_update_requests
-        shrink = requests < capacity_reqs and (prev_requests == -1 or requests < prev_requests)
+        shrink = requests < request_capacity and (prev_requests == -1 or requests < prev_requests)
         if shrink:
             persistent_metadata.block_table[requests:].zero_()
         update_paged = getattr(torch.ops.xllm_ops, "qwen4_update_paged_decode_metadata", None)
@@ -596,7 +596,7 @@ class PagedAttentionMetadataBuilder:
                 persistent_metadata.kv_seq_lens[:requests].fill_(self._query_width)
             else:
                 persistent_metadata.kv_seq_lens[:requests].copy_(kv)
-        persistent_metadata.kv_lengths = lengths if not dummy and requests == capacity_reqs else None
+        persistent_metadata.kv_lengths = lengths if not dummy and requests == request_capacity else None
         persistent_metadata._last_update_requests = requests
         self._refresh_main_graph_scheduler(persistent_metadata, lengths)
         if persistent_metadata.draft_step_schedulers and not persistent_metadata.in_graph_draft_schedulers:

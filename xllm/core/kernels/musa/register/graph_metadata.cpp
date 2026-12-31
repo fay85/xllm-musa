@@ -20,7 +20,7 @@ limitations under the License.
 
 namespace xllm {
 
-void register_runtime_schemas(torch::Library& m) {
+void register_graph_metadata_schemas(torch::Library& m) {
   m.def(
       "musa_update_decode_graph_metadata("
       "Tensor src_input_ids, Tensor src_positions, Tensor src_block_table, "
@@ -40,9 +40,9 @@ void register_runtime_schemas(torch::Library& m) {
       "Tensor(n!)? dst_gdn_ckpt_write=None) -> ()");
 }
 
-void register_runtime_musa(torch::Library& m) {
+void register_graph_metadata_musa(torch::Library& m) {
   m.impl("musa_update_decode_graph_metadata",
-         TORCH_FN(xllm::kernel::musa::musa_update_decode_graph_metadata));
+         TORCH_FN(xllm::kernel::musa::update_decode_graph_metadata));
 }
 
 }  // namespace xllm

@@ -245,11 +245,17 @@ inline bool try_stage_packed_int32_pair(const std::vector<int32_t>& first,
   return true;
 }
 
+inline constexpr size_t kMaxInt64VectorElements = 1024;
+inline constexpr size_t kMaxInt32VectorElements = 1024;
+
+inline constexpr bool can_stage_int64_vector(size_t num_elements) {
+  return num_elements > 0 && num_elements <= kMaxInt64VectorElements;
+}
+
 inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
                                    const torch::TensorOptions& options,
                                    torch::Tensor& device_out) {
-  constexpr size_t kMaxElements = 1024;
-  if (values.empty() || values.size() > kMaxElements ||
+  if (!can_stage_int64_vector(values.size()) ||
       options.device().type() != c10::DeviceType::PrivateUse1) {
     return false;
   }
@@ -258,7 +264,7 @@ inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
     return false;
   }
   const int64_t max_bytes =
-      static_cast<int64_t>(kMaxElements * sizeof(int64_t));
+      static_cast<int64_t>(kMaxInt64VectorElements * sizeof(int64_t));
   const int64_t count = static_cast<int64_t>(values.size());
   const int64_t bytes = count * static_cast<int64_t>(sizeof(int64_t));
   const c10::Device guarded_dev(c10::DeviceType::PrivateUse1,
@@ -283,8 +289,7 @@ inline bool try_stage_int64_vector(const std::vector<int64_t>& values,
 inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
                                    const torch::TensorOptions& options,
                                    torch::Tensor& device_out) {
-  constexpr size_t kMaxElements = 1024;
-  if (values.empty() || values.size() > kMaxElements ||
+  if (values.empty() || values.size() > kMaxInt32VectorElements ||
       options.device().type() != c10::DeviceType::PrivateUse1) {
     return false;
   }
@@ -294,7 +299,7 @@ inline bool try_stage_int32_vector(const std::vector<int32_t>& values,
     return false;
   }
   const int64_t max_bytes =
-      static_cast<int64_t>(kMaxElements * sizeof(int64_t));
+      static_cast<int64_t>(kMaxInt32VectorElements * sizeof(int64_t));
   const int64_t count = static_cast<int64_t>(values.size());
   const int64_t bytes =
       count * static_cast<int64_t>(is_i64 ? sizeof(int64_t) : sizeof(int32_t));
