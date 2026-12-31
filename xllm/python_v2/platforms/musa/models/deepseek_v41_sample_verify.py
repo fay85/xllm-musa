@@ -803,7 +803,7 @@ class _SampleVerifyGraphCache:
                     local_logits.copy_(saved_logits)
                     cap_stream.synchronize()
                     graph = torch.musa.MUSAGraph()
-                    with torch.musa.graph(graph, pool=self._pool, stream=cap_stream, capture_error_mode="thread_local"):
+                    with torch.musa.graph(graph, pool=self._pool, stream=cap_stream, capture_error_mode="relaxed"):
                         ok = self._run_body(
                             entry, local_logits, penalty_table, batch_size, query_width, k_pad, tp_rank, tp_size
                         )

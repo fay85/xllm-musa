@@ -912,7 +912,12 @@ class DeepseekV41DsparkModel(nn.Module):
         with torch.musa.stream(cap_stream), xllm_runtime.DeviceCaptureGuard(dev_idx):
             self._run_fast_wctx(cap_buf, pos_buf, sl_buf, swa_caches)
             cap_stream.synchronize()
-            with torch.musa.graph(graph, pool=self._wctx_pool, stream=cap_stream):
+            with torch.musa.graph(
+                graph,
+                pool=self._wctx_pool,
+                stream=cap_stream,
+                capture_error_mode="relaxed",
+            ):
                 out_buf = self._run_fast_wctx(cap_buf, pos_buf, sl_buf, swa_caches)
             cap_stream.synchronize()
             xllm_runtime.finalize_dsv41_custom_allreduce_graphs()
@@ -1537,7 +1542,12 @@ class DeepseekV41DsparkForCausalLM(PyModelBase):
                 for _ in range(2):
                     _body()
                     cap_stream.synchronize()
-                with torch.musa.graph(graph, pool=self._tree_graph_pool, stream=cap_stream):
+                with torch.musa.graph(
+                    graph,
+                    pool=self._tree_graph_pool,
+                    stream=cap_stream,
+                    capture_error_mode="relaxed",
+                ):
                     tree_out = _body()
                 cap_stream.synchronize()
                 xllm_runtime.finalize_dsv41_custom_allreduce_graphs()

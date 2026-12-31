@@ -1039,3 +1039,47 @@ def test_dspark_draft_stage_ring_wrap_reset_and_device_switch(
     assert all(e is None for e in stage._merge_events)
     assert all(d is None for d in stage._skip_event_devices)
     assert all(d is None for d in stage._merge_event_devices)
+
+
+def test_deepseek_v41_musa_graph_calls_use_relaxed_capture_error_mode() -> None:
+    """All DSV4.1 MUSA graph capture sites must pass capture_error_mode='relaxed'
+    to align with runners/musa_graph.py and avoid ProcessGroupMCCL watchdog aborts.
+    """
+    import ast
+    import inspect
+
+    from xllm.python_v2.platforms.musa import deepseek_v41_verify_replay as verify_replay_mod
+    from xllm.python_v2.platforms.musa.models import deepseek_v41_sample_verify as sample_verify_mod
+    from xllm.python_v2.platforms.musa.models import deepseek_v41_vision as vision_mod
+    from xllm.python_v2.platforms.musa.models.speculative import deepseek_v41_dspark as dspark_mod
+
+    expected_counts = {
+        dspark_mod: 2,
+        verify_replay_mod: 2,
+        sample_verify_mod: 1,
+        vision_mod: 1,
+    }
+    for mod, expected_count in expected_counts.items():
+        tree = ast.parse(inspect.getsource(mod))
+        matched = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "graph"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "musa"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "torch"
+            ):
+                matched += 1
+                mode_kw = next((kw for kw in node.keywords if kw.arg == "capture_error_mode"), None)
+                assert mode_kw is not None, f"Missing capture_error_mode in {mod.__name__}:{node.lineno}"
+                assert isinstance(mode_kw.value, ast.Constant) and mode_kw.value.value == "relaxed", (
+                    f"Expected capture_error_mode='relaxed' in {mod.__name__}:{node.lineno}"
+                )
+        assert matched == expected_count, (
+            f"Expected {expected_count} torch.musa.graph calls in {mod.__name__}, got {matched}"
+        )
